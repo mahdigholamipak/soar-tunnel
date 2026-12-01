@@ -5,6 +5,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
+	"slices"
 	"testing"
 	"time"
 )
@@ -195,7 +196,8 @@ func TestFailedCandidateWaitsOutTheLateGrace(t *testing.T) {
 		cand.onLoss(now)
 	}
 	c.discoverLocked(now)
-	if len(c.paths) != 2 {
+	c.discoverLocked(now.Add(lateGrace - time.Millisecond))
+	if len(c.paths) != 2 || c.paths[1] != cand {
 		t.Fatal("dropped before a late answer could come")
 	}
 	// It keeps probing: a probe in flight, then expired.
@@ -204,7 +206,7 @@ func TestFailedCandidateWaitsOutTheLateGrace(t *testing.T) {
 	cand.inflight = 0
 	cand.onLoss(now.Add(2 * time.Second))
 	c.discoverLocked(now.Add(lateGrace + time.Millisecond))
-	if len(c.paths) != 1 {
+	if slices.Contains(c.paths, cand) {
 		t.Fatal("a dead candidate outlived the late grace")
 	}
 
@@ -215,27 +217,35 @@ func TestFailedCandidateWaitsOutTheLateGrace(t *testing.T) {
 		t.Fatalf("no second candidate added: %d paths", len(c.paths))
 	}
 	slow := c.paths[1]
+	// Losses reset another way (AAAA after a refusal) give a fresh grace too.
+	for range 3 {
+		slow.onLoss(now)
+	}
+	c.discoverLocked(now)
+	slow.outN, slow.outIdx, slow.consec = 0, 0, 0
+	c.discoverLocked(now.Add(5 * time.Second))
+	now = now.Add(5 * time.Second)
 	for range 3 {
 		slow.onLoss(now)
 	}
 	c.discoverLocked(now)
 	slow.onLate(now.Add(-3500*time.Millisecond), 3500*time.Millisecond)
 	c.discoverLocked(now.Add(lateGrace + time.Millisecond))
-	if len(c.paths) != 2 {
+	if !slices.Contains(c.paths, slow) {
 		t.Fatal("a slow candidate that answered late was dropped")
 	}
 	for range 3 {
 		slow.onLoss(now)
 	}
 	c.discoverLocked(now.Add(lateGrace + 2*time.Millisecond))
-	if len(c.paths) != 1 {
+	if slices.Contains(c.paths, slow) {
 		t.Fatal("a candidate with an RTT estimate wasn't pruned at once")
 	}
 }
 
-// A configured resolver's late answer clears its run of losses but not its loss count, which
-// still drives its TCP fallback.
-func TestLateAnswerLeavesAConfiguredPathsLosses(t *testing.T) {
+// A configured resolver's late answer clears its losses too, so pickPathLocked doesn't rank it
+// behind dead resolvers for timeouts that were only too short for it.
+func TestLateAnswerClearsAConfiguredPathsLosses(t *testing.T) {
 	c := gapClient(t, Config{Resolvers: []string{"192.0.2.1:53"}, TCP: "off"})
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -245,7 +255,29 @@ func TestLateAnswerLeavesAConfiguredPathsLosses(t *testing.T) {
 		p.onLoss(now)
 	}
 	p.onLate(now.Add(-2500*time.Millisecond), 2500*time.Millisecond)
-	if !p.hasRTT || p.outN != 3 || p.consec != 0 {
-		t.Fatalf("hasRTT=%v outN=%d consec=%d; want the sample, the count kept, the run cleared", p.hasRTT, p.outN, p.consec)
+	if !p.hasRTT || p.outN != 0 || p.consec != 0 {
+		t.Fatalf("hasRTT=%v outN=%d consec=%d; want the sample and the losses cleared", p.hasRTT, p.outN, p.consec)
+	}
+}
+
+// A candidate waiting out its late grace doesn't hold up the next one.
+func TestDoomedCandidateFreesItsSlot(t *testing.T) {
+	c := gapClient(t, Config{Resolvers: []string{"192.0.2.1:53"}, TCP: "off"})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	enableDiscovery(c, 3, "192.0.2.2:53", "192.0.2.3:53")
+	c.cfg.Discovery.Concurrency = 1
+	now := time.Now()
+	c.paths[0].verified = true
+	c.discoverLocked(now)
+	if len(c.paths) != 2 {
+		t.Fatalf("no candidate added: %d paths", len(c.paths))
+	}
+	for range 3 {
+		c.paths[1].onLoss(now)
+	}
+	c.discoverLocked(now.Add(time.Second))
+	if len(c.paths) != 3 {
+		t.Fatalf("%d paths; want the next candidate added while the first waits out its grace", len(c.paths))
 	}
 }

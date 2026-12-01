@@ -232,7 +232,11 @@ func (c *Client) wantsCandidateLocked(now time.Time) bool {
 // late answer in that time teaches it its round trip (onLate). A dead one is pruned that much
 // later, however many probes it sends meanwhile.
 func (p *path) failed(now time.Time) bool {
-	if p.outN < 3 || p.inflight > 0 {
+	if p.outN < 3 {
+		p.doomed = time.Time{} // its losses were reset: judge it afresh
+		return false
+	}
+	if p.inflight > 0 {
 		return false
 	}
 	if p.hasRTT {
@@ -266,7 +270,10 @@ func (c *Client) discoverLocked(now time.Time) {
 			}
 			continue // never answered: drop it
 		case p.candidate:
-			probing++
+			// One waiting out its late grace doesn't hold up the next candidate.
+			if p.doomed.IsZero() {
+				probing++
+			}
 		}
 		kept = append(kept, p)
 	}
