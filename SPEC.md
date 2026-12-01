@@ -506,7 +506,9 @@ application data (vectors: `stream_open`). The server dials the destination over
 - If the dial succeeds, the server sends **OPENED** and relays bytes both ways.
 - If the dial fails or the destination isn't allowed, the server sends **RESET_STREAM** with code 1.
 
-The client may send application data before OPENED arrives.
+The client may send application data before OPENED arrives. A server may also replace the
+connection after OPENED (see §9), so a client MUST also accept RESET_STREAM after OPENED and treat
+it as the stream failing.
 
 ### 8.3 Flow control
 
@@ -547,6 +549,12 @@ None of this affects compatibility, but it's most of why Soar performs as it doe
 - **TCP/53 fallback:** a resolver whose UDP path never answers gets a TCP path.
 - **Hold:** the client asks for 500 ms. It keeps `2 + backlog` polls outstanding while it has
   streams open, and none when idle.
+- **A late ClientHello gets a fresh connection:** some destinations, such as Google's front end,
+  close a connection whose TLS handshake hasn't finished within about 10 s of the TCP connect,
+  and through the tunnel a handshake takes round trips of seconds. On port 443 the server reads
+  the client's first TLS record whole before relaying. Unless it arrived within a second of the
+  dial that sent OPENED, the server sends it on a connection dialed then, and keeps the first one
+  only if that dial fails. Other ports relay at once, since a destination there may speak first.
 - **Server safety:** the server dials only public addresses on ports 80 and 443. It caps sessions
   and streams, rate-limits the bytes answered to each source /24 or /48 (amplification), and runs
   hellos on a bounded worker pool.

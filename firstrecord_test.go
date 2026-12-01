@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -47,11 +49,14 @@ func startRecordingOrigin(t *testing.T, want int) (string, *recordingOrigin) {
 				oc := originConn{got: n, payload: buf[:n]}
 				if err == nil {
 					oc.ready = time.Since(accepted)
-					c.Write([]byte("ok"))
 				}
+				// Recorded before the reply, so a client that has the reply sees it.
 				o.mu.Lock()
 				o.conns = append(o.conns, oc)
 				o.mu.Unlock()
+				if err == nil {
+					c.Write([]byte("ok"))
+				}
 			}()
 		}
 	}()
@@ -80,7 +85,19 @@ func tlsRecord(n int) []byte {
 // reached origin, as kindling's connect phase does.
 func dialThrough(t *testing.T, origin string) net.Conn {
 	t.Helper()
-	srv, pub := startServer(t)
+	return dialThroughWith(t, origin, ServerConfig{Dial: loopbackDial})
+}
+
+// dialThroughWith is dialThrough with a server built from cfg. The origin's port stands in for 443,
+// whose streams hold for their first record.
+func dialThroughWith(t *testing.T, origin string, cfg ServerConfig) net.Conn {
+	t.Helper()
+	_, port, err := net.SplitHostPort(origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.tlsPort = port
+	srv, pub := startServerWith(t, cfg)
 	res := lossyForwarder(t, srv, 0, 50*time.Millisecond, 20*time.Millisecond)
 	c, err := NewClient(Config{Zone: testZone, ServerKey: pub, Resolvers: []string{res}})
 	if err != nil {
@@ -175,7 +192,7 @@ func TestNonTLSStreamKeepsTheConnection(t *testing.T) {
 
 func TestReadFirstRecord(t *testing.T) {
 	big := make([]byte, 5)
-	big[0] = recordTypeHandshake
+	big[0], big[1] = recordTypeHandshake, 3
 	binary.BigEndian.PutUint16(big[3:], maxTLSRecord+1)
 	for _, tc := range []struct {
 		name    string
@@ -187,12 +204,13 @@ func TestReadFirstRecord(t *testing.T) {
 		{"not TLS", []byte("GET /"), []byte("G"), false},
 		{"oversized length", append(big, 1, 2, 3), big, false},
 		{"finished mid-header", tlsRecord(10)[:3], tlsRecord(10)[:3], false},
+		{"not a TLS version", []byte{recordTypeHandshake, 0, 0, 0, 1}, []byte{recordTypeHandshake, 0}, false},
 		{"finished mid-record", tlsRecord(10)[:9], tlsRecord(10)[:9], true},
 		{"finished at once", nil, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := pipeConn(t, tc.in)
-			got, isTLS, err := readFirstRecord(c)
+			got, isTLS, err := readFirstRecord(c, time.Second)
 			if err != nil || !bytes.Equal(got, tc.want) || isTLS != tc.wantTLS {
 				t.Fatalf("got %q, %v, %v; want %q, %v", got, isTLS, err, tc.want, tc.wantTLS)
 			}
@@ -213,4 +231,86 @@ func pipeConn(t *testing.T, in []byte) *Conn {
 	}
 	s.mu.Unlock()
 	return &Conn{st: st}
+}
+
+// If the fresh connection can't be had, the stream goes on over the one that confirmed the
+// destination, which may still be inside the destination's window, rather than failing.
+func TestFailedRedialKeepsTheFirstConnection(t *testing.T) {
+	hello := tlsRecord(300)
+	origin, o := startRecordingOrigin(t, len(hello))
+	var dials atomic.Int32
+	conn := dialThroughWith(t, origin, ServerConfig{Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dials.Add(1) > 1 {
+			return nil, errors.New("second dial refused")
+		}
+		return loopbackDial(ctx, network, addr)
+	}})
+	time.Sleep(2 * reuseDialWithin)
+	if _, err := conn.Write(hello); err != nil {
+		t.Fatal(err)
+	}
+	conn.SetReadDeadline(time.Now().Add(20 * time.Second))
+	if _, err := io.ReadFull(conn, make([]byte, 2)); err != nil {
+		t.Fatalf("no reply over the first connection: %v", err)
+	}
+	if conns := o.snapshot(); len(conns) != 1 || !bytes.Equal(conns[0].payload, hello) || dials.Load() != 2 {
+		t.Fatalf("got %d dials and %+v; want a refused redial and the hello on the first connection", dials.Load(), conns)
+	}
+}
+
+// A stream that never sends its first record gives up its destination connection after
+// firstRecordWait, and so does one the client abandons while the server waits.
+func TestWaitingForTheFirstRecordEnds(t *testing.T) {
+	for _, abandon := range []bool{false, true} {
+		origin, o := startRecordingOrigin(t, 1)
+		conn := dialThroughWith(t, origin, ServerConfig{Dial: loopbackDial, firstRecordWait: time.Second})
+		if abandon {
+			conn.Close()
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for len(o.snapshot()) == 0 && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if conns := o.snapshot(); len(conns) != 1 || conns[0].got != 0 {
+			t.Fatalf("abandon=%v: got %+v; the destination connection should close without data", abandon, conns)
+		}
+	}
+}
+
+// On a port that isn't held for a first record, a destination that speaks first is relayed at
+// once, as before.
+func TestDestinationFirstOnAnotherPort(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		c.Write([]byte("hello client"))
+		time.Sleep(5 * time.Second)
+	}()
+	srv, pub := startServer(t)
+	res := lossyForwarder(t, srv, 0, 50*time.Millisecond, 20*time.Millisecond)
+	c, err := NewClient(Config{Zone: testZone, ServerKey: pub, Resolvers: []string{res}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	conn, err := c.DialContext(ctx, "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetReadDeadline(time.Now().Add(20 * time.Second))
+	got := make([]byte, len("hello client"))
+	if _, err := io.ReadFull(conn, got); err != nil || string(got) != "hello client" {
+		t.Fatalf("got %q, %v; want the destination's greeting", got, err)
+	}
 }
