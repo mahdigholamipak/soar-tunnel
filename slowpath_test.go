@@ -1,0 +1,114 @@
+package soar
+
+import (
+	"context"
+	"testing"
+	"time"
+)
+
+// A resolver slower than the initial rto still carries the tunnel: its answers arrive after
+// their queries expired, and the client learns the path's round trip from them rather than
+// writing every query off as lost. Answers here take 1.4 to 1.8 s against a first rto of 1 s.
+func TestSlowResolverLearnsItsRoundTrip(t *testing.T) {
+	srv, pub := startServer(t)
+	res := lossyForwarder(t, srv, 0, 700*time.Millisecond, 200*time.Millisecond)
+	c, err := NewClient(Config{Zone: testZone, ServerKey: pub, Resolvers: []string{res}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	origin := startOrigin(t)
+	if d := fetch(t, c, origin, 4000); d > 45*time.Second {
+		t.Fatalf("4 KB took %v", d)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var srtt time.Duration
+	for _, p := range c.paths {
+		if p.hasRTT && p.tcp == nil {
+			srtt = p.srtt
+		}
+	}
+	if srtt < time.Second {
+		t.Fatalf("the path's srtt is %v; it should have learned a round trip over 1 s", srtt)
+	}
+}
+
+// A path slower than the old 3 s cap: answers take 3.4 to 4 s, so rto has to grow past 3 s, or
+// every query on it expires before its answer and the stream's destination never reaches the
+// server.
+func TestVerySlowResolverNeedsAHigherRTOCap(t *testing.T) {
+	srv, pub := startServer(t)
+	res := lossyForwarder(t, srv, 0, 1700*time.Millisecond, 300*time.Millisecond)
+	c, err := NewClient(Config{Zone: testZone, ServerKey: pub, Resolvers: []string{res}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	fetch(t, c, startOrigin(t), 100)
+}
+
+// A late answer is a sample only while nothing on the path answers in time: on a path that does,
+// it may be a resolver's own retry, whose round trip says nothing about the path.
+func TestLateAnswerSampledOnlyWhenNothingCameInTime(t *testing.T) {
+	sent := time.Unix(100, 0)
+	p := &path{}
+	p.onLate(sent, 2*time.Second)
+	if !p.hasRTT || p.srtt != 2*time.Second {
+		t.Fatalf("a late answer on a path with nothing on time since: srtt %v, want 2s", p.srtt)
+	}
+
+	p = &path{srtt: 100 * time.Millisecond, rttvar: 50 * time.Millisecond, hasRTT: true, consec: 3, lastSuccess: sent.Add(time.Second)}
+	p.onLate(sent, 2*time.Second)
+	if p.srtt != 100*time.Millisecond {
+		t.Fatalf("a late answer on a path answering on time moved srtt to %v", p.srtt)
+	}
+
+	// A quiet fast path with one query out and one loss: nothing else could have answered in
+	// time, but a single expiry isn't evidence that rto is too short.
+	p = &path{srtt: 100 * time.Millisecond, rttvar: 50 * time.Millisecond, hasRTT: true, consec: 1, lastSuccess: sent.Add(-time.Second)}
+	p.onLate(sent, 2*time.Second)
+	if p.srtt != 100*time.Millisecond {
+		t.Fatalf("one late answer after a single loss moved srtt to %v", p.srtt)
+	}
+	p.consec = 2
+	p.onLate(sent, 2*time.Second)
+	if p.srtt == 100*time.Millisecond {
+		t.Fatal("a late answer after a run of losses should be a sample")
+	}
+}
+
+// A poll waits out the hold its header asks for, at most 1.5 s, not the configured Hold: with a
+// longer Hold and a slow path's rto, a lost poll's retry could otherwise come after the session's
+// liveness limit.
+func TestPollTimeoutUsesTheEncodedHold(t *testing.T) {
+	srv, pub := startServer(t)
+	c, err := NewClient(Config{Zone: testZone, ServerKey: pub, Resolvers: []string{srv}, Hold: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	conn, err := c.DialContext(context.Background(), "tcp", startOrigin(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		for _, q := range c.pending {
+			if q.poll && !q.expired {
+				wait := q.deadline.Sub(q.sent)
+				limit := q.p.rto() + 1500*time.Millisecond
+				c.mu.Unlock()
+				if wait > limit {
+					t.Fatalf("a poll waits %v, more than rto plus the 1.5 s hold its header can ask for (%v)", wait, limit)
+				}
+				return
+			}
+		}
+		c.mu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("no poll went out")
+}
