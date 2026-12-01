@@ -1085,7 +1085,9 @@ func (c *Client) sendDataLocked(cs *clientSession, p *path, now time.Time, allow
 
 	timeout := p.rto()
 	if !data {
-		timeout += c.cfg.Hold
+		// The hold the query asks for, which the header caps at 1.5 s, not the configured one:
+		// waiting out a longer Hold would only delay a lost poll's retry.
+		timeout += time.Duration(holdClass) * 100 * time.Millisecond
 	}
 	if cs.unanswered.IsZero() {
 		cs.unanswered = now

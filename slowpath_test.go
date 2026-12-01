@@ -1,6 +1,7 @@
 package soar
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -75,4 +76,39 @@ func TestLateAnswerSampledOnlyWhenNothingCameInTime(t *testing.T) {
 	if p.srtt == 100*time.Millisecond {
 		t.Fatal("a late answer after a run of losses should be a sample")
 	}
+}
+
+// A poll waits out the hold its header asks for, at most 1.5 s, not the configured Hold: with a
+// longer Hold and a slow path's rto, a lost poll's retry could otherwise come after the session's
+// liveness limit.
+func TestPollTimeoutUsesTheEncodedHold(t *testing.T) {
+	srv, pub := startServer(t)
+	c, err := NewClient(Config{Zone: testZone, ServerKey: pub, Resolvers: []string{srv}, Hold: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	conn, err := c.DialContext(context.Background(), "tcp", startOrigin(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		for _, q := range c.pending {
+			if q.poll && !q.expired {
+				wait := q.deadline.Sub(q.sent)
+				limit := q.p.rto() + 1500*time.Millisecond
+				c.mu.Unlock()
+				if wait > limit {
+					t.Fatalf("a poll waits %v, more than rto plus the 1.5 s hold its header can ask for (%v)", wait, limit)
+				}
+				return
+			}
+		}
+		c.mu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("no poll went out")
 }
