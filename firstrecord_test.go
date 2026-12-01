@@ -63,6 +63,19 @@ func startRecordingOrigin(t *testing.T, want int) (string, *recordingOrigin) {
 	return ln.Addr().String(), o
 }
 
+// waitFor returns the recorded connections once there are n of them, or whatever there is after
+// timeout.
+func (o *recordingOrigin) waitFor(n int, timeout time.Duration) []originConn {
+	deadline := time.Now().Add(timeout)
+	for {
+		conns := o.snapshot()
+		if len(conns) >= n || time.Now().After(deadline) {
+			return conns
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func (o *recordingOrigin) snapshot() []originConn {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -135,7 +148,9 @@ func TestSlowClientHelloGetsAFreshConnection(t *testing.T) {
 	if _, err := io.ReadFull(conn, reply); err != nil {
 		t.Fatalf("no reply through the fresh connection: %v", err)
 	}
-	conns := o.snapshot()
+	// The reply proves only that the fresh connection was recorded. The first one is recorded
+	// once its handler sees the server close it, which can come a moment later.
+	conns := o.waitFor(2, 5*time.Second)
 	var carried []originConn
 	for _, oc := range conns {
 		if oc.got > 0 {
