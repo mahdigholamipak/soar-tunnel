@@ -29,7 +29,8 @@ type ServerConfig struct {
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
 	// MaxHold caps how long an idle poll is held waiting for data. Default 1.5s.
 	MaxHold time.Duration
-	// LossTimeout declares a downstream packet lost if neither acked nor reported. Default 3s.
+	// LossTimeout declares a downstream packet lost if neither acked nor reported. Default 3s; a
+	// session on a slower path waits twice its acknowledgement RTT instead, up to 10 s.
 	LossTimeout time.Duration
 	// IdleTimeout ends sessions that send nothing. Default 2m.
 	IdleTimeout time.Duration
@@ -1028,12 +1029,7 @@ func (s *Server) sweep() {
 			s.mu.Unlock()
 			for _, ss := range sessions {
 				ss.mu.Lock()
-				for pn, p := range ss.sent {
-					if now.Sub(p.at) > s.cfg.LossTimeout {
-						dbg("srv TIMEOUT-LOSS down=%d up=%d streams=%d", pn, p.replyTo, len(p.streams))
-						ss.declareLost(pn)
-					}
-				}
+				ss.expireUnacked(now, s.cfg.LossTimeout)
 				idle := now.Sub(ss.lastSeen) > s.cfg.IdleTimeout || ss.closed ||
 					(!ss.used.Load() && now.Sub(ss.created) > 15*time.Second)
 				out := ss.drainLocked(now)

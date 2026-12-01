@@ -390,6 +390,29 @@ func (s *session) onAck(rs rangeSet, now time.Time) {
 	}
 }
 
+// maxLossTimeout caps lossTimeout, so a path that stops answering is still noticed.
+const maxLossTimeout = 10 * time.Second
+
+// lossTimeout is how long a downstream packet may go unacknowledged before it's declared lost:
+// base, or twice the smoothed acknowledgement RTT on a path slower than that. A fixed timeout
+// below a slow path's round trip would declare every packet lost before its ack could arrive,
+// and resend each one for nothing. Caller holds s.mu.
+func (s *session) lossTimeout(base time.Duration) time.Duration {
+	return max(base, min(2*s.ackRTT, maxLossTimeout))
+}
+
+// expireUnacked declares lost every downstream packet unacknowledged for lossTimeout(base). Caller
+// holds s.mu.
+func (s *session) expireUnacked(now time.Time, base time.Duration) {
+	limit := s.lossTimeout(base)
+	for pn, p := range s.sent {
+		if now.Sub(p.at) > limit {
+			dbg("srv TIMEOUT-LOSS down=%d up=%d streams=%d", pn, p.replyTo, len(p.streams))
+			s.declareLost(pn)
+		}
+	}
+}
+
 // acked applies a delivered packet. Caller holds s.mu.
 func (s *session) acked(p *sentPkt) {
 	delete(s.sent, p.pn)
