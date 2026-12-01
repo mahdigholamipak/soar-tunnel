@@ -568,8 +568,9 @@ func (p *path) rto() time.Duration {
 
 // maxRTO caps rto. Recursive resolvers retry upstream on their own timers, so a path can take
 // seconds per query and still deliver; the cap must sit above that, or every query on such a
-// path expires before its answer and the path never gets going. It stays well under
-// deadSessionAfter, so a lost query and its retry fit inside it.
+// path expires before its answer and the path never gets going. A path learns its RTT from
+// answers up to lateGrace past the first 1 s timeout, so up to about 4 s; the cap leaves room
+// for its variance, and stays well under deadSessionAfter, so a lost query and its retry fit.
 const maxRTO = 6 * time.Second
 
 func (p *path) lossRate() float64 {
@@ -625,9 +626,11 @@ func (p *path) sampleRTT(rtt time.Duration) {
 }
 
 // onLate takes the round trip of a query that was sent at sent and answered after it expired, as
-// a sample only if nothing on p was answered in time since (see onAnswer).
+// a sample only when p's rto looks too short: p has no estimate yet, or its last two queries or
+// more expired, and nothing on it was answered in time since this one was sent (see onAnswer). A
+// single late answer on a path that's otherwise on time is left alone.
 func (p *path) onLate(sent time.Time, rtt time.Duration) {
-	if p.lastSuccess.Before(sent) {
+	if (!p.hasRTT || p.consec >= 2) && p.lastSuccess.Before(sent) {
 		p.sampleRTT(rtt)
 	}
 }

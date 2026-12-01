@@ -57,9 +57,22 @@ func TestLateAnswerSampledOnlyWhenNothingCameInTime(t *testing.T) {
 		t.Fatalf("a late answer on a path with nothing on time since: srtt %v, want 2s", p.srtt)
 	}
 
-	p = &path{srtt: 100 * time.Millisecond, rttvar: 50 * time.Millisecond, hasRTT: true, lastSuccess: sent.Add(time.Second)}
+	p = &path{srtt: 100 * time.Millisecond, rttvar: 50 * time.Millisecond, hasRTT: true, consec: 3, lastSuccess: sent.Add(time.Second)}
 	p.onLate(sent, 2*time.Second)
 	if p.srtt != 100*time.Millisecond {
 		t.Fatalf("a late answer on a path answering on time moved srtt to %v", p.srtt)
+	}
+
+	// A quiet fast path with one query out and one loss: nothing else could have answered in
+	// time, but a single expiry isn't evidence that rto is too short.
+	p = &path{srtt: 100 * time.Millisecond, rttvar: 50 * time.Millisecond, hasRTT: true, consec: 1, lastSuccess: sent.Add(-time.Second)}
+	p.onLate(sent, 2*time.Second)
+	if p.srtt != 100*time.Millisecond {
+		t.Fatalf("one late answer after a single loss moved srtt to %v", p.srtt)
+	}
+	p.consec = 2
+	p.onLate(sent, 2*time.Second)
+	if p.srtt == 100*time.Millisecond {
+		t.Fatal("a late answer after a run of losses should be a sample")
 	}
 }
