@@ -273,6 +273,38 @@ func TestFailedRedialKeepsTheFirstConnection(t *testing.T) {
 	}
 }
 
+// A redial that hangs gives up after redialTimeout, and the first connection carries the stream
+// while it may still be inside the destination's window.
+func TestHungRedialFallsBackQuickly(t *testing.T) {
+	hello := tlsRecord(300)
+	origin, o := startRecordingOrigin(t, len(hello))
+	var dials atomic.Int32
+	conn := dialThroughWith(t, origin, ServerConfig{redialTimeout: 500 * time.Millisecond, Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dials.Add(1) > 1 {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return loopbackDial(ctx, network, addr)
+	}})
+	time.Sleep(2 * reuseDialWithin)
+	if _, err := conn.Write(hello); err != nil {
+		t.Fatal(err)
+	}
+	conn.SetReadDeadline(time.Now().Add(20 * time.Second))
+	if _, err := io.ReadFull(conn, make([]byte, 2)); err != nil {
+		t.Fatalf("no reply over the first connection: %v", err)
+	}
+	conns := o.snapshot()
+	if len(conns) != 1 || !bytes.Equal(conns[0].payload, hello) {
+		t.Fatalf("got %+v; want the hello on the first connection", conns)
+	}
+	// The hello was written about 2 s after the first connect: within the redial's 500 ms of
+	// that, not after a full dial timeout.
+	if conns[0].ready > 2*reuseDialWithin+3*time.Second {
+		t.Fatalf("the hello reached the first connection %v after its connect", conns[0].ready)
+	}
+}
+
 // A stream that never sends its first record gives up its destination connection after
 // firstRecordWait. A stream aborted while the server waits ends through the same read error.
 func TestWaitingForTheFirstRecordEnds(t *testing.T) {

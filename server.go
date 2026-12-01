@@ -51,9 +51,11 @@ type ServerConfig struct {
 	Logger     *slog.Logger
 
 	// tlsPort is the destination port whose streams hold for their first record (see
-	// serveStream), and firstRecordWait how long they hold; set by tests.
+	// serveStream), firstRecordWait how long they hold, and redialTimeout how long a redial may
+	// take; set by tests.
 	tlsPort         string
 	firstRecordWait time.Duration
+	redialTimeout   time.Duration
 }
 
 func (c *ServerConfig) setDefaults() {
@@ -62,6 +64,9 @@ func (c *ServerConfig) setDefaults() {
 	}
 	if c.firstRecordWait <= 0 {
 		c.firstRecordWait = firstRecordWait
+	}
+	if c.redialTimeout <= 0 {
+		c.redialTimeout = redialTimeout
 	}
 	if c.Dial == nil {
 		d := &net.Dialer{Timeout: 15 * time.Second, Control: PublicOnly}
@@ -660,11 +665,12 @@ func (ss *srvSession) serveStream(st *stream) {
 		c.Close()
 		return
 	}
-	up, err := ss.dial(st, addr)
+	up, err := ss.dial(st, addr, 30*time.Second)
 	if err != nil {
 		ss.refuse(st, addr, err)
 		return
 	}
+	dialed := time.Now()
 	// Tell the client the destination is reachable: a caller that must know a connection is up
 	// before sending (kindling's connect phase) waits for this.
 	ss.mu.Lock()
@@ -683,7 +689,6 @@ func (ss *srvSession) serveStream(st *stream) {
 		relay(c, up, nil)
 		return
 	}
-	dialed := time.Now()
 	first, isTLS, err := readFirstRecord(c, ss.srv.cfg.firstRecordWait)
 	if err != nil {
 		up.Close()
@@ -692,8 +697,9 @@ func (ss *srvSession) serveStream(st *stream) {
 	}
 	if isTLS && time.Since(dialed) > reuseDialWithin {
 		// The first connection may still be inside the destination's window, so it carries the
-		// stream if the new one can't be had.
-		if fresh, err := ss.dial(st, addr); err == nil {
+		// stream if the new one can't be had, and the redial gets only a short time: a dial that
+		// hangs would otherwise hold the record until that window had closed too.
+		if fresh, err := ss.dial(st, addr, ss.srv.cfg.redialTimeout); err == nil {
 			up.Close()
 			up = fresh
 		}
@@ -711,6 +717,11 @@ func holdsFirstRecord(addr, tlsPort string) bool {
 // reuseDialWithin is how soon after the first dial a stream's first TLS record must arrive for
 // that connection to carry it, rather than a fresh one.
 const reuseDialWithin = time.Second
+
+// redialTimeout bounds the dial that replaces a stream's first connection. A dial from the server
+// to a destination takes milliseconds, and the first connection, kept if the redial fails, is
+// running out its handshake window meanwhile.
+const redialTimeout = 2 * time.Second
 
 // firstRecordWait bounds how long a confirmed connection waits for the client's first record. A
 // kindling round tripper holds an untaken connection for 10 s, and its request still has to cross
@@ -776,9 +787,9 @@ func readFirstRecord(c *Conn, wait time.Duration) (first []byte, isTLS bool, err
 // recordTypeHandshake is the TLS content type a ClientHello's record carries.
 const recordTypeHandshake = 22
 
-// dial connects to the stream's destination. Aborting the stream cancels it.
-func (ss *srvSession) dial(st *stream, addr string) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(ss.srv.ctx, 30*time.Second)
+// dial connects to the stream's destination, within timeout. Aborting the stream cancels it.
+func (ss *srvSession) dial(st *stream, addr string, timeout time.Duration) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ss.srv.ctx, timeout)
 	defer cancel()
 	go func() {
 		select {
