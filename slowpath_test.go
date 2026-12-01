@@ -175,3 +175,77 @@ func TestLateAnswerKeepsASlowCandidate(t *testing.T) {
 		}
 	}
 }
+
+// A candidate that failed without an RTT estimate is kept for lateGrace, long enough for a probe
+// on a 3 to 4 s path to be answered late; a dead one is still pruned once that has passed, even
+// while it keeps probing, and one that already learned its RTT is pruned at once.
+func TestFailedCandidateWaitsOutTheLateGrace(t *testing.T) {
+	c := gapClient(t, Config{Resolvers: []string{"192.0.2.1:53"}, TCP: "off"})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	enableDiscovery(c, 2, "192.0.2.2:53")
+	now := time.Now()
+	c.paths[0].verified = true
+	c.discoverLocked(now)
+	if len(c.paths) != 2 || !c.paths[1].candidate {
+		t.Fatalf("no candidate added: %d paths", len(c.paths))
+	}
+	cand := c.paths[1]
+	for range 3 {
+		cand.onLoss(now)
+	}
+	c.discoverLocked(now)
+	if len(c.paths) != 2 {
+		t.Fatal("dropped before a late answer could come")
+	}
+	// It keeps probing: a probe in flight, then expired.
+	cand.inflight = 1
+	c.discoverLocked(now.Add(time.Second))
+	cand.inflight = 0
+	cand.onLoss(now.Add(2 * time.Second))
+	c.discoverLocked(now.Add(lateGrace + time.Millisecond))
+	if len(c.paths) != 1 {
+		t.Fatal("a dead candidate outlived the late grace")
+	}
+
+	enableDiscovery(c, 2, "192.0.2.3:53")
+	now = now.Add(time.Minute)
+	c.discoverLocked(now)
+	if len(c.paths) != 2 {
+		t.Fatalf("no second candidate added: %d paths", len(c.paths))
+	}
+	slow := c.paths[1]
+	for range 3 {
+		slow.onLoss(now)
+	}
+	c.discoverLocked(now)
+	slow.onLate(now.Add(-3500*time.Millisecond), 3500*time.Millisecond)
+	c.discoverLocked(now.Add(lateGrace + time.Millisecond))
+	if len(c.paths) != 2 {
+		t.Fatal("a slow candidate that answered late was dropped")
+	}
+	for range 3 {
+		slow.onLoss(now)
+	}
+	c.discoverLocked(now.Add(lateGrace + 2*time.Millisecond))
+	if len(c.paths) != 1 {
+		t.Fatal("a candidate with an RTT estimate wasn't pruned at once")
+	}
+}
+
+// A configured resolver's late answer clears its run of losses but not its loss count, which
+// still drives its TCP fallback.
+func TestLateAnswerLeavesAConfiguredPathsLosses(t *testing.T) {
+	c := gapClient(t, Config{Resolvers: []string{"192.0.2.1:53"}, TCP: "off"})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p := c.paths[0]
+	now := time.Now()
+	for range 3 {
+		p.onLoss(now)
+	}
+	p.onLate(now.Add(-2500*time.Millisecond), 2500*time.Millisecond)
+	if !p.hasRTT || p.outN != 3 || p.consec != 0 {
+		t.Fatalf("hasRTT=%v outN=%d consec=%d; want the sample, the count kept, the run cleared", p.hasRTT, p.outN, p.consec)
+	}
+}
