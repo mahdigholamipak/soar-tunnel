@@ -629,9 +629,18 @@ func (p *path) sampleRTT(rtt time.Duration) {
 // a sample only when p's rto looks too short: p has no estimate yet, or its last two queries or
 // more expired, and nothing on it was answered in time since this one was sent (see onAnswer). A
 // single late answer on a path that's otherwise on time is left alone.
+//
+// The first estimate an unverified path gets this way clears its losses: they were timeouts too
+// short for it, not signs that it's dead, and discovery would otherwise drop the candidate before
+// a query could use what it learned. It gets a fresh count once; if it keeps failing with the
+// learned timeout, it's dropped as before.
 func (p *path) onLate(sent time.Time, rtt time.Duration) {
 	if (!p.hasRTT || p.consec >= 2) && p.lastSuccess.Before(sent) {
+		first := !p.hasRTT
 		p.sampleRTT(rtt)
+		if first && p.hasRTT && !p.verified {
+			p.outN, p.outIdx, p.consec = 0, 0, 0
+		}
 	}
 }
 

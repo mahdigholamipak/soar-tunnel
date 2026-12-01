@@ -142,3 +142,36 @@ func TestLateHelloAnswerIsAnRTTSample(t *testing.T) {
 		t.Fatalf("hasRTT=%v srtt=%v; want the late hello's %v", p.hasRTT, p.srtt, rtt)
 	}
 }
+
+// A discovered resolver whose first queries all expired, but which then answered one late, isn't
+// dropped before a query can use the timeout it learned; if it keeps failing, it still is.
+func TestLateAnswerKeepsASlowCandidate(t *testing.T) {
+	c := gapClient(t, Config{Resolvers: []string{"192.0.2.1:53"}, TCP: "off"})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	enableDiscovery(c, 2, "192.0.2.2:53")
+	now := time.Now()
+	c.paths[0].verified = true
+	c.discoverLocked(now)
+	if len(c.paths) != 2 || !c.paths[1].candidate {
+		t.Fatalf("no candidate added: %d paths", len(c.paths))
+	}
+	cand := c.paths[1]
+	for range 3 {
+		cand.onLoss(now)
+	}
+	cand.onLate(now.Add(-2500*time.Millisecond), 2500*time.Millisecond)
+	c.discoverLocked(now)
+	if len(c.paths) != 2 {
+		t.Fatal("the candidate was dropped although it had just answered")
+	}
+	for range 3 {
+		cand.onLoss(now)
+	}
+	c.discoverLocked(now)
+	for _, p := range c.paths {
+		if p == cand {
+			t.Fatal("a candidate failing with its learned timeout was kept")
+		}
+	}
+}
