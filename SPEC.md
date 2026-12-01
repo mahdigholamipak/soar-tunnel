@@ -459,7 +459,13 @@ The reference server holds at most 128 queries per session; past that it answers
   need an acknowledgement, and an idle session would never go quiet.
 - When to declare a downstream packet lost is the server's choice. The reference declares a packet
   lost when one sent later has been acknowledged and it has been outstanding more than 9/8 of the
-  smoothed acknowledgement RTT. It also declares lost any packet unacknowledged for 3 s.
+  smoothed acknowledgement RTT. It also declares lost any packet unacknowledged for 3 s, or for
+  twice the smoothed acknowledgement RTT on a slower path, up to 10 s. An acknowledgement of a
+  packet already declared lost still updates the RTT, counting at most 5 s, since its data was
+  resent under a new packet number: otherwise a path whose every acknowledgement takes longer than
+  3 s would never raise the timeout. The RTT is one per session, so with paths of different speeds
+  the 9/8 rule can still declare a slow path's packets lost early, and a fast path's losses are
+  found more slowly.
 
 ### 7.4 Ending a session
 
