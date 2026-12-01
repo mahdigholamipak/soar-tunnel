@@ -547,7 +547,7 @@ func (c *Client) nextDeadlineLocked(now time.Time) time.Duration {
 			next = p.suspended
 		}
 		// A candidate waiting out its late grace is pruned when it ends.
-		if !p.doomed.IsZero() && !p.verified && !p.hasRTT {
+		if !p.doomed.IsZero() && !p.verified && !p.hasRTT && p.outN >= 3 {
 			if t := p.doomed.Add(lateGrace); t.Before(next) {
 				next = t
 			}
