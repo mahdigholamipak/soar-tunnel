@@ -1272,6 +1272,10 @@ func (c *Client) onHelloLocked(q *pendingQuery, reply []byte, now time.Time) {
 	if !q.expired {
 		p.inflight--
 		p.onSuccess(now, now.Sub(q.sent), c.cfg.MaxPathWindow)
+	} else {
+		// As with a late data answer: without the sample, a resolver slower than the first 1 s
+		// timeout probes with that timeout again, and discovery drops it before it can learn.
+		p.onLate(q.sent, now.Sub(q.sent))
 	}
 	if cs.established {
 		return

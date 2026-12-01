@@ -2,6 +2,9 @@ package soar
 
 import (
 	"context"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/rand"
 	"testing"
 	"time"
 )
@@ -111,4 +114,31 @@ func TestPollTimeoutUsesTheEncodedHold(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("no poll went out")
+}
+
+// An authenticated hello answered after it expired teaches its path the round trip, as a late
+// data answer does.
+func TestLateHelloAnswerIsAnRTTSample(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	c, err := NewClient(Config{Zone: testZone, ServerKey: pub, Resolvers: []string{"192.0.2.1:53"}, TCP: "off"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	eph, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	reply, _, _, err := serverHello(priv, eph.PublicKey().Bytes(), 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p := c.paths[0]
+	now := time.Now()
+	const rtt = 2500 * time.Millisecond
+	q := &pendingQuery{txn: 1, p: p, sess: &clientSession{ready: make(chan struct{}), eph: eph}, sent: now.Add(-rtt), hello: true, expired: true, errRcode: -1}
+	c.pending[q.txn] = q
+	c.onHelloLocked(q, reply, now)
+	if !p.hasRTT || p.srtt != rtt {
+		t.Fatalf("hasRTT=%v srtt=%v; want the late hello's %v", p.hasRTT, p.srtt, rtt)
+	}
 }
