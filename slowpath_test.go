@@ -57,13 +57,13 @@ func TestVerySlowResolverNeedsAHigherRTOCap(t *testing.T) {
 func TestLateAnswerSampledOnlyWhenNothingCameInTime(t *testing.T) {
 	sent := time.Unix(100, 0)
 	p := &path{}
-	p.onLate(sent, 2*time.Second)
+	p.onLate(sent, 2*time.Second, false)
 	if !p.hasRTT || p.srtt != 2*time.Second {
 		t.Fatalf("a late answer on a path with nothing on time since: srtt %v, want 2s", p.srtt)
 	}
 
 	p = &path{srtt: 100 * time.Millisecond, rttvar: 50 * time.Millisecond, hasRTT: true, consec: 3, lastSuccess: sent.Add(time.Second)}
-	p.onLate(sent, 2*time.Second)
+	p.onLate(sent, 2*time.Second, false)
 	if p.srtt != 100*time.Millisecond {
 		t.Fatalf("a late answer on a path answering on time moved srtt to %v", p.srtt)
 	}
@@ -71,12 +71,12 @@ func TestLateAnswerSampledOnlyWhenNothingCameInTime(t *testing.T) {
 	// A quiet fast path with one query out and one loss: nothing else could have answered in
 	// time, but a single expiry isn't evidence that rto is too short.
 	p = &path{srtt: 100 * time.Millisecond, rttvar: 50 * time.Millisecond, hasRTT: true, consec: 1, lastSuccess: sent.Add(-time.Second)}
-	p.onLate(sent, 2*time.Second)
+	p.onLate(sent, 2*time.Second, false)
 	if p.srtt != 100*time.Millisecond {
 		t.Fatalf("one late answer after a single loss moved srtt to %v", p.srtt)
 	}
 	p.consec = 2
-	p.onLate(sent, 2*time.Second)
+	p.onLate(sent, 2*time.Second, false)
 	if p.srtt == 100*time.Millisecond {
 		t.Fatal("a late answer after a run of losses should be a sample")
 	}
@@ -161,7 +161,7 @@ func TestLateAnswerKeepsASlowCandidate(t *testing.T) {
 	for range 3 {
 		cand.onLoss(now)
 	}
-	cand.onLate(now.Add(-2500*time.Millisecond), 2500*time.Millisecond)
+	cand.onLate(now.Add(-2500*time.Millisecond), 2500*time.Millisecond, false)
 	c.discoverLocked(now)
 	if len(c.paths) != 2 {
 		t.Fatal("the candidate was dropped although it had just answered")
@@ -229,7 +229,7 @@ func TestFailedCandidateWaitsOutTheLateGrace(t *testing.T) {
 		slow.onLoss(now)
 	}
 	c.discoverLocked(now)
-	slow.onLate(now.Add(-3500*time.Millisecond), 3500*time.Millisecond)
+	slow.onLate(now.Add(-3500*time.Millisecond), 3500*time.Millisecond, false)
 	c.discoverLocked(now.Add(lateGrace + time.Millisecond))
 	if !slices.Contains(c.paths, slow) {
 		t.Fatal("a slow candidate that answered late was dropped")
@@ -243,26 +243,63 @@ func TestFailedCandidateWaitsOutTheLateGrace(t *testing.T) {
 	}
 }
 
-// A configured resolver's late answer clears its run of losses. Its loss count, which adds its TCP
-// sibling, is kept until that sibling exists, and cleared after, so dead resolvers don't outrank it.
+// A configured resolver's late answer clears its losses, unless it may still get a TCP sibling,
+// which its loss count is what adds.
 func TestLateAnswerAndAConfiguredPathsLosses(t *testing.T) {
-	c := gapClient(t, Config{Resolvers: []string{"192.0.2.1:53"}, TCP: "off"})
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	now := time.Now()
-	for _, sibling := range []bool{false, true} {
+	for _, tc := range []struct {
+		tcp     string
+		sibling bool
+		keep    bool
+	}{{"auto", false, true}, {"auto", true, false}, {"off", false, false}} {
+		c := gapClient(t, Config{Resolvers: []string{"192.0.2.1:53"}, TCP: tc.tcp})
+		c.mu.Lock()
 		p := c.paths[0]
-		p.hasRTT, p.outN, p.outIdx, p.consec, p.sibling = false, 0, 0, 0, sibling
+		p.sibling = tc.sibling
 		for range 3 {
 			p.onLoss(now)
 		}
-		p.onLate(now.Add(-2500*time.Millisecond), 2500*time.Millisecond)
-		want := 3
-		if sibling {
-			want = 0
+		p.onLate(now.Add(-2500*time.Millisecond), 2500*time.Millisecond, c.siblingDueLocked(p))
+		want := 0
+		if tc.keep {
+			want = 3
 		}
 		if !p.hasRTT || p.outN != want || p.consec != 0 {
-			t.Fatalf("sibling=%v: hasRTT=%v outN=%d consec=%d; want outN=%d", sibling, p.hasRTT, p.outN, p.consec, want)
+			t.Errorf("TCP %s, sibling=%v: hasRTT=%v outN=%d consec=%d; want outN=%d", tc.tcp, tc.sibling, p.hasRTT, p.outN, p.consec, want)
 		}
+		c.mu.Unlock()
+	}
+}
+
+// A candidate waiting out its late grace still counts toward Concurrency, and is pruned when the
+// grace ends even with a probe in flight.
+func TestDoomedCandidateHoldsItsSlotUntilTheGraceEnds(t *testing.T) {
+	c := gapClient(t, Config{Resolvers: []string{"192.0.2.1:53"}, TCP: "off"})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	enableDiscovery(c, 3, "192.0.2.2:53", "192.0.2.3:53")
+	c.cfg.Discovery.Concurrency = 1
+	now := time.Now()
+	c.paths[0].verified = true
+	c.discoverLocked(now)
+	if len(c.paths) != 2 {
+		t.Fatalf("no candidate added: %d paths", len(c.paths))
+	}
+	cand := c.paths[1]
+	for range 3 {
+		cand.onLoss(now)
+	}
+	c.discoverLocked(now)
+	cand.inflight = 1
+	c.discoverLocked(now.Add(time.Second))
+	if len(c.paths) != 2 || c.wantsCandidateLocked(now.Add(time.Second)) {
+		t.Fatalf("%d paths; a doomed candidate must still hold its slot", len(c.paths))
+	}
+	if d := c.nextDeadlineLocked(now.Add(2500 * time.Millisecond)); d > lateGrace-2500*time.Millisecond+time.Millisecond {
+		t.Fatalf("next wake in %v; want the grace's end", d)
+	}
+	c.discoverLocked(now.Add(lateGrace))
+	if slices.Contains(c.paths, cand) {
+		t.Fatal("not pruned when the grace ended, with a probe in flight")
 	}
 }

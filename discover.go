@@ -236,6 +236,10 @@ func (p *path) failed(now time.Time) bool {
 		p.doomed = time.Time{} // its losses were reset: judge it afresh
 		return false
 	}
+	// Once the grace has run out, a probe still in flight doesn't extend it.
+	if !p.hasRTT && !p.doomed.IsZero() && now.Sub(p.doomed) >= lateGrace {
+		return true
+	}
 	if p.inflight > 0 {
 		return false
 	}
@@ -245,7 +249,7 @@ func (p *path) failed(now time.Time) bool {
 	if p.doomed.IsZero() {
 		p.doomed = now
 	}
-	return now.Sub(p.doomed) > lateGrace
+	return false
 }
 
 // discoverLocked adds candidate paths at the configured pace while too few paths are healthy,
