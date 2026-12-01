@@ -270,10 +270,7 @@ func (c *Client) discoverLocked(now time.Time) {
 			}
 			continue // never answered: drop it
 		case p.candidate:
-			// One waiting out its late grace doesn't hold up the next candidate.
-			if p.doomed.IsZero() {
-				probing++
-			}
+			probing++
 		}
 		kept = append(kept, p)
 	}

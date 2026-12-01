@@ -243,41 +243,26 @@ func TestFailedCandidateWaitsOutTheLateGrace(t *testing.T) {
 	}
 }
 
-// A configured resolver's late answer clears its losses too, so pickPathLocked doesn't rank it
-// behind dead resolvers for timeouts that were only too short for it.
-func TestLateAnswerClearsAConfiguredPathsLosses(t *testing.T) {
+// A configured resolver's late answer clears its run of losses. Its loss count, which adds its TCP
+// sibling, is kept until that sibling exists, and cleared after, so dead resolvers don't outrank it.
+func TestLateAnswerAndAConfiguredPathsLosses(t *testing.T) {
 	c := gapClient(t, Config{Resolvers: []string{"192.0.2.1:53"}, TCP: "off"})
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	p := c.paths[0]
 	now := time.Now()
-	for range 3 {
-		p.onLoss(now)
-	}
-	p.onLate(now.Add(-2500*time.Millisecond), 2500*time.Millisecond)
-	if !p.hasRTT || p.outN != 0 || p.consec != 0 {
-		t.Fatalf("hasRTT=%v outN=%d consec=%d; want the sample and the losses cleared", p.hasRTT, p.outN, p.consec)
-	}
-}
-
-// A candidate waiting out its late grace doesn't hold up the next one.
-func TestDoomedCandidateFreesItsSlot(t *testing.T) {
-	c := gapClient(t, Config{Resolvers: []string{"192.0.2.1:53"}, TCP: "off"})
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	enableDiscovery(c, 3, "192.0.2.2:53", "192.0.2.3:53")
-	c.cfg.Discovery.Concurrency = 1
-	now := time.Now()
-	c.paths[0].verified = true
-	c.discoverLocked(now)
-	if len(c.paths) != 2 {
-		t.Fatalf("no candidate added: %d paths", len(c.paths))
-	}
-	for range 3 {
-		c.paths[1].onLoss(now)
-	}
-	c.discoverLocked(now.Add(time.Second))
-	if len(c.paths) != 3 {
-		t.Fatalf("%d paths; want the next candidate added while the first waits out its grace", len(c.paths))
+	for _, sibling := range []bool{false, true} {
+		p := c.paths[0]
+		p.hasRTT, p.outN, p.outIdx, p.consec, p.sibling = false, 0, 0, 0, sibling
+		for range 3 {
+			p.onLoss(now)
+		}
+		p.onLate(now.Add(-2500*time.Millisecond), 2500*time.Millisecond)
+		want := 3
+		if sibling {
+			want = 0
+		}
+		if !p.hasRTT || p.outN != want || p.consec != 0 {
+			t.Fatalf("sibling=%v: hasRTT=%v outN=%d consec=%d; want outN=%d", sibling, p.hasRTT, p.outN, p.consec, want)
+		}
 	}
 }
