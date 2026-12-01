@@ -506,9 +506,9 @@ application data (vectors: `stream_open`). The server dials the destination over
 - If the dial succeeds, the server sends **OPENED** and relays bytes both ways.
 - If the dial fails or the destination isn't allowed, the server sends **RESET_STREAM** with code 1.
 
-The client may send application data before OPENED arrives. A server may also replace the
-connection after OPENED (see §9), so a client MUST also accept RESET_STREAM after OPENED and treat
-it as the stream failing.
+The client may send application data before OPENED arrives. A server may still end a stream after
+OPENED, for instance when the client's first bytes never come (see §9), so a client MUST accept
+RESET_STREAM after OPENED and treat it as the stream failing.
 
 ### 8.3 Flow control
 

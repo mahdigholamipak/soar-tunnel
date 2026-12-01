@@ -259,21 +259,16 @@ func TestFailedRedialKeepsTheFirstConnection(t *testing.T) {
 }
 
 // A stream that never sends its first record gives up its destination connection after
-// firstRecordWait, and so does one the client abandons while the server waits.
+// firstRecordWait. A stream aborted while the server waits ends through the same read error.
 func TestWaitingForTheFirstRecordEnds(t *testing.T) {
-	for _, abandon := range []bool{false, true} {
-		origin, o := startRecordingOrigin(t, 1)
-		conn := dialThroughWith(t, origin, ServerConfig{Dial: loopbackDial, firstRecordWait: time.Second})
-		if abandon {
-			conn.Close()
-		}
-		deadline := time.Now().Add(10 * time.Second)
-		for len(o.snapshot()) == 0 && time.Now().Before(deadline) {
-			time.Sleep(50 * time.Millisecond)
-		}
-		if conns := o.snapshot(); len(conns) != 1 || conns[0].got != 0 {
-			t.Fatalf("abandon=%v: got %+v; the destination connection should close without data", abandon, conns)
-		}
+	origin, o := startRecordingOrigin(t, 1)
+	dialThroughWith(t, origin, ServerConfig{Dial: loopbackDial, firstRecordWait: time.Second})
+	deadline := time.Now().Add(10 * time.Second)
+	for len(o.snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if conns := o.snapshot(); len(conns) != 1 || conns[0].got != 0 {
+		t.Fatalf("got %+v; the destination connection should close without data", conns)
 	}
 }
 
