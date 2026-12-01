@@ -2,6 +2,10 @@ package soar
 
 import (
 	"context"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/rand"
+	"slices"
 	"testing"
 	"time"
 )
@@ -111,4 +115,200 @@ func TestPollTimeoutUsesTheEncodedHold(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("no poll went out")
+}
+
+// An authenticated hello answered after it expired teaches its path the round trip, as a late
+// data answer does.
+func TestLateHelloAnswerIsAnRTTSample(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	c, err := NewClient(Config{Zone: testZone, ServerKey: pub, Resolvers: []string{"192.0.2.1:53"}, TCP: "off"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	eph, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	reply, _, _, err := serverHello(priv, eph.PublicKey().Bytes(), 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p := c.paths[0]
+	now := time.Now()
+	const rtt = 2500 * time.Millisecond
+	q := &pendingQuery{txn: 1, p: p, sess: &clientSession{ready: make(chan struct{}), eph: eph}, sent: now.Add(-rtt), hello: true, expired: true, errRcode: -1}
+	c.pending[q.txn] = q
+	c.onHelloLocked(q, reply, now)
+	if !p.hasRTT || p.srtt != rtt {
+		t.Fatalf("hasRTT=%v srtt=%v; want the late hello's %v", p.hasRTT, p.srtt, rtt)
+	}
+}
+
+// A discovered resolver whose first queries all expired, but which then answered one late, isn't
+// dropped before a query can use the timeout it learned; if it keeps failing, it still is.
+func TestLateAnswerKeepsASlowCandidate(t *testing.T) {
+	c := gapClient(t, Config{Resolvers: []string{"192.0.2.1:53"}, TCP: "off"})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	enableDiscovery(c, 2, "192.0.2.2:53")
+	now := time.Now()
+	c.paths[0].verified = true
+	c.discoverLocked(now)
+	if len(c.paths) != 2 || !c.paths[1].candidate {
+		t.Fatalf("no candidate added: %d paths", len(c.paths))
+	}
+	cand := c.paths[1]
+	for range 3 {
+		cand.onLoss(now)
+	}
+	cand.onLate(now.Add(-2500*time.Millisecond), 2500*time.Millisecond)
+	c.discoverLocked(now)
+	if len(c.paths) != 2 {
+		t.Fatal("the candidate was dropped although it had just answered")
+	}
+	for range 3 {
+		cand.onLoss(now)
+	}
+	c.discoverLocked(now)
+	for _, p := range c.paths {
+		if p == cand {
+			t.Fatal("a candidate failing with its learned timeout was kept")
+		}
+	}
+}
+
+// A candidate that failed without an RTT estimate is kept for lateGrace, long enough for a probe
+// on a 3 to 4 s path to be answered late; a dead one is still pruned once that has passed, even
+// while it keeps probing, and one that already learned its RTT is pruned at once.
+func TestFailedCandidateWaitsOutTheLateGrace(t *testing.T) {
+	c := gapClient(t, Config{Resolvers: []string{"192.0.2.1:53"}, TCP: "off"})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	enableDiscovery(c, 2, "192.0.2.2:53")
+	now := time.Now()
+	c.paths[0].verified = true
+	c.discoverLocked(now)
+	if len(c.paths) != 2 || !c.paths[1].candidate {
+		t.Fatalf("no candidate added: %d paths", len(c.paths))
+	}
+	cand := c.paths[1]
+	for range 3 {
+		cand.onLoss(now)
+	}
+	c.discoverLocked(now)
+	c.discoverLocked(now.Add(lateGrace - time.Millisecond))
+	if len(c.paths) != 2 || c.paths[1] != cand {
+		t.Fatal("dropped before a late answer could come")
+	}
+	// It keeps probing: a probe in flight, then expired.
+	cand.inflight = 1
+	c.discoverLocked(now.Add(time.Second))
+	cand.inflight = 0
+	cand.onLoss(now.Add(2 * time.Second))
+	c.discoverLocked(now.Add(lateGrace + time.Millisecond))
+	if slices.Contains(c.paths, cand) {
+		t.Fatal("a dead candidate outlived the late grace")
+	}
+
+	enableDiscovery(c, 2, "192.0.2.3:53")
+	now = now.Add(time.Minute)
+	c.discoverLocked(now)
+	if len(c.paths) != 2 {
+		t.Fatalf("no second candidate added: %d paths", len(c.paths))
+	}
+	slow := c.paths[1]
+	// Losses reset another way (AAAA after a refusal) give a fresh grace too.
+	for range 3 {
+		slow.onLoss(now)
+	}
+	c.discoverLocked(now)
+	slow.outN, slow.outIdx, slow.consec = 0, 0, 0
+	c.discoverLocked(now.Add(5 * time.Second))
+	now = now.Add(5 * time.Second)
+	for range 3 {
+		slow.onLoss(now)
+	}
+	c.discoverLocked(now)
+	slow.onLate(now.Add(-3500*time.Millisecond), 3500*time.Millisecond)
+	c.discoverLocked(now.Add(lateGrace + time.Millisecond))
+	if !slices.Contains(c.paths, slow) {
+		t.Fatal("a slow candidate that answered late was dropped")
+	}
+	for range 3 {
+		slow.onLoss(now)
+	}
+	c.discoverLocked(now.Add(lateGrace + 2*time.Millisecond))
+	if slices.Contains(c.paths, slow) {
+		t.Fatal("a candidate with an RTT estimate wasn't pruned at once")
+	}
+}
+
+// A configured resolver's late answer clears its losses too, so pickPathLocked doesn't rank it
+// behind dead resolvers for timeouts that were only too short for it.
+func TestLateAnswerClearsAConfiguredPathsLosses(t *testing.T) {
+	c := gapClient(t, Config{Resolvers: []string{"192.0.2.1:53"}, TCP: "auto"})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p := c.paths[0]
+	now := time.Now()
+	for range 3 {
+		p.onLoss(now)
+	}
+	p.onLate(now.Add(-2500*time.Millisecond), 2500*time.Millisecond)
+	if !p.hasRTT || p.outN != 0 || p.consec != 0 {
+		t.Fatalf("hasRTT=%v outN=%d consec=%d; want the sample and the losses cleared", p.hasRTT, p.outN, p.consec)
+	}
+}
+
+// A doomed candidate that then answers in time stops scheduling the grace's wake.
+func TestVerifiedCandidateNoLongerWakesForItsGrace(t *testing.T) {
+	c := gapClient(t, Config{Resolvers: []string{"192.0.2.1:53"}, TCP: "off"})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	enableDiscovery(c, 2, "192.0.2.2:53")
+	now := time.Now()
+	c.paths[0].verified = true
+	c.discoverLocked(now)
+	cand := c.paths[1]
+	for range 3 {
+		cand.onLoss(now)
+	}
+	c.discoverLocked(now)
+	cand.onSuccess(now, 300*time.Millisecond, c.cfg.MaxPathWindow)
+	if d := c.nextDeadlineLocked(now.Add(lateGrace + time.Second)); d < 500*time.Millisecond {
+		t.Fatalf("next wake in %v after the candidate was verified; the loop would spin", d)
+	}
+}
+
+// A candidate waiting out its late grace still counts toward Concurrency, and is pruned when the
+// grace ends even with a probe in flight.
+func TestDoomedCandidateHoldsItsSlotUntilTheGraceEnds(t *testing.T) {
+	c := gapClient(t, Config{Resolvers: []string{"192.0.2.1:53"}, TCP: "off"})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	enableDiscovery(c, 3, "192.0.2.2:53", "192.0.2.3:53")
+	c.cfg.Discovery.Concurrency = 1
+	now := time.Now()
+	c.paths[0].verified = true
+	c.discoverLocked(now)
+	if len(c.paths) != 2 {
+		t.Fatalf("no candidate added: %d paths", len(c.paths))
+	}
+	cand := c.paths[1]
+	for range 3 {
+		cand.onLoss(now)
+	}
+	c.discoverLocked(now)
+	cand.inflight = 1
+	c.discoverLocked(now.Add(time.Second))
+	if len(c.paths) != 2 || c.wantsCandidateLocked(now.Add(time.Second)) {
+		t.Fatalf("%d paths; a doomed candidate must still hold its slot", len(c.paths))
+	}
+	if d := c.nextDeadlineLocked(now.Add(2500 * time.Millisecond)); d > lateGrace-2500*time.Millisecond+time.Millisecond {
+		t.Fatalf("next wake in %v; want the grace's end", d)
+	}
+	c.discoverLocked(now.Add(lateGrace))
+	if slices.Contains(c.paths, cand) {
+		t.Fatal("not pruned when the grace ended, with a probe in flight")
+	}
 }
