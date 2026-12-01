@@ -82,7 +82,28 @@ func TestSlowAcksRaiseTheLossTimeout(t *testing.T) {
 	}
 	// The path stops answering: what's left times out, and is forgotten once no ack can matter.
 	s.expireUnacked(t0.Add(60*time.Second+lateAckWindow+maxLossTimeout), base)
-	if len(s.sent) != 0 || len(s.timedOut) != 0 {
-		t.Fatalf("%d unacked and %d timed-out packets kept; want none after %v", len(s.sent), len(s.timedOut), lateAckWindow)
+	if len(s.sent) != 0 || len(s.lostSent) != 0 {
+		t.Fatalf("%d unacked and %d lost packets kept; want none after %v", len(s.sent), len(s.lostSent), lateAckWindow)
+	}
+}
+
+// A packet declared lost any way, here as the client's LOST report does, still gives an RTT
+// sample when its ack comes late, counting at most maxLateSample.
+func TestLateAckOfALostPacketIsClamped(t *testing.T) {
+	s := newSession(false, streamConfig{StreamWindow: 1 << 16, SendBuffer: 1 << 16, MaxStreams: 8}, nil, nil)
+	t0 := time.Unix(100, 0)
+	s.ackRTT = 200 * time.Millisecond
+	s.sent[5] = &sentPkt{pn: 5, at: t0}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.declareLost(5)
+	var rs rangeSet
+	rs.add(5, 6)
+	s.onAck(rs, t0.Add(9*time.Second))
+	if want := (7*200*time.Millisecond + maxLateSample) / 8; s.ackRTT != want {
+		t.Fatalf("ackRTT = %v; want %v", s.ackRTT, want)
+	}
+	if len(s.lostSent) != 0 {
+		t.Fatal("the acked packet's send time was kept")
 	}
 }
