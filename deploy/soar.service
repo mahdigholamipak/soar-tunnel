@@ -6,8 +6,9 @@ Wants=network-online.target
 [Service]
 # The private key never leaves the host; systemd hands it to the unprivileged service as a credential.
 LoadCredential=key:/etc/soar/key
-# Replace ZONE with the zone delegated to this host, and ADDR with its public IP.
-ExecStart=/usr/local/bin/soar-server -zone ZONE -key-file ${CREDENTIALS_DIRECTORY}/key -listen ADDR:53
+# Replace ZONE with the zone delegated to this host, and ADDR with its public IP. Binding that
+# address, not :53, leaves systemd-resolved's stub listener on 127.0.0.53 alone.
+ExecStart=/usr/local/bin/soar-server -zone ZONE -key-file %d/key -listen ADDR:53
 DynamicUser=yes
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
