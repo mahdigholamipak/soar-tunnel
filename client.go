@@ -568,8 +568,9 @@ func (p *path) rto() time.Duration {
 
 // maxRTO caps rto. Recursive resolvers retry upstream on their own timers, so a path can take
 // seconds per query and still deliver; the cap must sit above that, or every query on such a
-// path expires before its answer and the path never gets going.
-const maxRTO = 10 * time.Second
+// path expires before its answer and the path never gets going. It stays well under
+// deadSessionAfter, so a lost query and its retry fit inside it.
+const maxRTO = 6 * time.Second
 
 func (p *path) lossRate() float64 {
 	if p.outN == 0 {
@@ -621,6 +622,14 @@ func (p *path) sampleRTT(rtt time.Duration) {
 	}
 	p.rttvar = (3*p.rttvar + d) / 4
 	p.srtt = (7*p.srtt + rtt) / 8
+}
+
+// onLate takes the round trip of a query that was sent at sent and answered after it expired, as
+// a sample only if nothing on p was answered in time since (see onAnswer).
+func (p *path) onLate(sent time.Time, rtt time.Duration) {
+	if p.lastSuccess.Before(sent) {
+		p.sampleRTT(rtt)
+	}
 }
 
 // onLoss backs off on runs of losses. Random loss is scattered among successes; a resolver's
@@ -1230,11 +1239,12 @@ func (c *Client) onAnswer(msg []byte) {
 	}
 	cs.mu.Unlock()
 	if late {
-		// The query already counted as lost, so this changes nothing else, but its round trip
-		// is still a sample: every query has its own ID, so the answer can't belong to another.
-		// Without it a path slower than the initial rto never learns how slow it is, and every
-		// query on it keeps expiring before its answer.
-		p.sampleRTT(now.Sub(q.sent) - held)
+		// The query already counted as lost. Its round trip is a sample only if no answer on
+		// this path came in time since it was sent: then rto is too short for the path, which
+		// would otherwise never learn how slow it is, and every query on it would keep expiring
+		// before its answer. A path answering on time is left alone, since a late answer there
+		// may be a resolver's own retry, whose round trip the client can't measure.
+		p.onLate(q.sent, now.Sub(q.sent)-held)
 		return
 	}
 	p.inflight--

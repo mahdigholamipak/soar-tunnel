@@ -32,3 +32,34 @@ func TestSlowResolverLearnsItsRoundTrip(t *testing.T) {
 		t.Fatalf("the path's srtt is %v; it should have learned a round trip over 1 s", srtt)
 	}
 }
+
+// A path slower than the old 3 s cap: answers take 3.4 to 4 s, so rto has to grow past 3 s, or
+// every query on it expires before its answer and the stream's destination never reaches the
+// server.
+func TestVerySlowResolverNeedsAHigherRTOCap(t *testing.T) {
+	srv, pub := startServer(t)
+	res := lossyForwarder(t, srv, 0, 1700*time.Millisecond, 300*time.Millisecond)
+	c, err := NewClient(Config{Zone: testZone, ServerKey: pub, Resolvers: []string{res}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	fetch(t, c, startOrigin(t), 100)
+}
+
+// A late answer is a sample only while nothing on the path answers in time: on a path that does,
+// it may be a resolver's own retry, whose round trip says nothing about the path.
+func TestLateAnswerSampledOnlyWhenNothingCameInTime(t *testing.T) {
+	sent := time.Unix(100, 0)
+	p := &path{}
+	p.onLate(sent, 2*time.Second)
+	if !p.hasRTT || p.srtt != 2*time.Second {
+		t.Fatalf("a late answer on a path with nothing on time since: srtt %v, want 2s", p.srtt)
+	}
+
+	p = &path{srtt: 100 * time.Millisecond, rttvar: 50 * time.Millisecond, hasRTT: true, lastSuccess: sent.Add(time.Second)}
+	p.onLate(sent, 2*time.Second)
+	if p.srtt != 100*time.Millisecond {
+		t.Fatalf("a late answer on a path answering on time moved srtt to %v", p.srtt)
+	}
+}

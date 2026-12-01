@@ -537,6 +537,10 @@ None of this affects compatibility, but it's most of why Soar performs as it doe
 - **Every resolver is a path,** with its own RTT estimate, loss record and congestion window. The
   window grows like TCP's and shrinks on *runs* of losses, so rate limits slow a path but random
   loss doesn't.
+- **A slow path learns its RTT from late answers.** A query times out after 1 s until its path
+  has an estimate, and after at most 6 s once it does. An answer that comes after its query
+  timed out is still used, and is an RTT sample while nothing on that path answers in time, so a
+  path whose resolvers take seconds per query isn't written off as lost.
 - **Name length** starts at 101 characters on every path, since some networks drop longer names.
   After 3 successes it probes 253 with a fully padded packet.
 - **Answer size** starts at class 0 (512 bytes) and is trialled upward against a 512-byte baseline.
