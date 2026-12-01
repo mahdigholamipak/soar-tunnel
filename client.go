@@ -563,8 +563,13 @@ func (p *path) rto() time.Duration {
 	if !p.hasRTT {
 		return time.Second
 	}
-	return min(max(p.srtt+max(4*p.rttvar, 50*time.Millisecond), 200*time.Millisecond), 3*time.Second)
+	return min(max(p.srtt+max(4*p.rttvar, 50*time.Millisecond), 200*time.Millisecond), maxRTO)
 }
+
+// maxRTO caps rto. Recursive resolvers retry upstream on their own timers, so a path can take
+// seconds per query and still deliver; the cap must sit above that, or every query on such a
+// path expires before its answer and the path never gets going.
+const maxRTO = 10 * time.Second
 
 func (p *path) lossRate() float64 {
 	if p.outN == 0 {
@@ -591,24 +596,31 @@ func (p *path) onSuccess(now time.Time, rtt time.Duration, maxWin int) {
 	p.verified = true
 	p.lastSuccess = now
 	p.successes++
-	if rtt > 0 {
-		if !p.hasRTT {
-			p.srtt, p.rttvar, p.hasRTT = rtt, rtt/2, true
-		} else {
-			d := p.srtt - rtt
-			if d < 0 {
-				d = -d
-			}
-			p.rttvar = (3*p.rttvar + d) / 4
-			p.srtt = (7*p.srtt + rtt) / 8
-		}
-	}
+	p.sampleRTT(rtt)
 	if p.cwnd < p.ssthresh {
 		p.cwnd++
 	} else {
 		p.cwnd += 1 / p.cwnd
 	}
 	p.cwnd = min(p.cwnd, float64(maxWin))
+}
+
+// sampleRTT folds a query's round trip, less any time the server held it, into srtt and rttvar
+// (RFC 6298 §2).
+func (p *path) sampleRTT(rtt time.Duration) {
+	if rtt <= 0 {
+		return
+	}
+	if !p.hasRTT {
+		p.srtt, p.rttvar, p.hasRTT = rtt, rtt/2, true
+		return
+	}
+	d := p.srtt - rtt
+	if d < 0 {
+		d = -d
+	}
+	p.rttvar = (3*p.rttvar + d) / 4
+	p.srtt = (7*p.srtt + rtt) / 8
 }
 
 // onLoss backs off on runs of losses. Random loss is scattered among successes; a resolver's
@@ -1218,6 +1230,11 @@ func (c *Client) onAnswer(msg []byte) {
 	}
 	cs.mu.Unlock()
 	if late {
+		// The query already counted as lost, so this changes nothing else, but its round trip
+		// is still a sample: every query has its own ID, so the answer can't belong to another.
+		// Without it a path slower than the initial rto never learns how slow it is, and every
+		// query on it keeps expiring before its answer.
+		p.sampleRTT(now.Sub(q.sent) - held)
 		return
 	}
 	p.inflight--
