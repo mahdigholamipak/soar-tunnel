@@ -14,7 +14,7 @@ None. All existing test invariants remain strictly immutable.
 - [x] **Milestone 2: Smart Real-Time Network Self-Tuning Engine (`tuner.go`)**
   - [x] 2.1 Implement `AdaptiveTuner` in `tuner.go` with dynamic RTT tracking, dial timeout clamping, and composite quality scoring
   - [x] 2.2 Wire `AdaptiveTuner` into `MultiClient` and `Client` in `cmd/soar-client/main.go` and `client.go`
-  - [x] 2.3 Integrate adaptive FEC parity scaling based on real-time packet loss rates
+  - [x] 2.3 ~~Integrate adaptive FEC parity scaling~~ — removed 2026-12-30: FEC was never wired into the data path; dead code, frame 0x10 and claims deleted, loss recovery is selective retransmission
   - [x] 2.4 Emit `[TUNER]` telemetry metrics for live dashboard reporting in Windows and Android
 
 - [x] **Milestone 3: Resolvers Management & Bank Overhaul in Windows GUI**
