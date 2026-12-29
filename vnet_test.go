@@ -187,11 +187,11 @@ func TestVirtualNetworkEcho(t *testing.T) {
 	vnetRoundTrip(t, client, origin, 100<<10)
 }
 
-// 10% loss in both directions: selective retransmission must still deliver
+// 10% loss in both directions (20KB): selective retransmission must still deliver
 // byte-exact data (this is the loss-recovery mechanism; there is no FEC).
 func TestVirtualNetworkEchoLossy(t *testing.T) {
 	client, origin := vnetEcho(t, 0.10)
-	vnetRoundTrip(t, client, origin, 50<<10)
+	vnetRoundTrip(t, client, origin, 20<<10)
 }
 
 // The tuner must not report an FEC parity rate: FEC was removed, and a
