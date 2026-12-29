@@ -13,6 +13,7 @@ import (
 	"math"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -64,6 +65,12 @@ type Config struct {
 	DialTCP      func(ctx context.Context, network, address string) (net.Conn, error)
 	Tuner        *AdaptiveTuner
 	Logger       *slog.Logger
+	// ForbiddenSubstrings lists substrings some resolvers drop queries for when they
+	// appear in the QNAME; the client breaks them up in the encoding (the server
+	// decoder skips the inserted '-'), so no emitted query contains one. Nil uses
+	// the defaults observed in the wild ("v2ra", "tunnel"); an empty slice disables
+	// the protection.
+	ForbiddenSubstrings []string
 }
 
 // maxLimitClass is the answer-size class for MaxAnswer (512 + 48*class bytes).
@@ -295,6 +302,18 @@ func NewClient(cfg Config) (*Client, error) {
 	z, err := parseZone(cfg.Zone)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.ForbiddenSubstrings != nil {
+		words, err := normalizeForbidden(cfg.ForbiddenSubstrings)
+		if err != nil {
+			return nil, err
+		}
+		z.forbidden = words
+	}
+	for _, w := range z.forbidden {
+		if strings.Contains(z.dotless, w) {
+			cfg.Logger.Warn("zone itself contains a forbidden substring; queries under it may be dropped by some resolvers", "word", w)
+		}
 	}
 	if z.maxPayload(cfg.SafeQName) < 2+pubLen {
 		return nil, errors.New("soar: SafeQName too short to carry a handshake under this zone")
@@ -1132,9 +1151,38 @@ func (c *Client) liveQueriesLocked() int {
 	return n
 }
 
+// helloPayload builds one hello: sid 0, the ephemeral public key, and short random
+// padding. Servers ignore hello bytes past the key (SPEC §4.2), so the padding makes
+// every hello's QNAME different: a hello whose encoding happens to contain a substring
+// some resolver drops (e.g. "v2ra") is not resent identically forever, and retries on
+// other paths don't share one fate. Candidates whose encoding still contains a
+// forbidden substring are resampled; appendQuery's breakForbidden is the backstop.
+func (c *Client) helloPayload(cs *clientSession) []byte {
+	room := c.z.maxPayload(c.cfg.SafeQName) - (2 + pubLen)
+	pad := min(room, 12)
+	var payload []byte
+	for range 16 {
+		payload = make([]byte, 2, 2+pubLen+max(pad, 0))
+		payload = append(payload, cs.eph.PublicKey().Bytes()...)
+		if pad > 0 {
+			n := pad
+			if pad >= 4 {
+				var b [1]byte
+				rand.Read(b[:])
+				n = 4 + int(b[0])%(pad-3)
+			}
+			payload = append(payload, make([]byte, n)...)
+			rand.Read(payload[2+pubLen:])
+		}
+		enc := b32Append(nil, payload)
+		if _, _, bad := findForbidden(enc, c.z.dotless, c.z.forbidden); !bad {
+			return payload
+		}
+	}
+	return payload
+}
+
 func (c *Client) sendHellosLocked(cs *clientSession, now time.Time) {
-	payload := make([]byte, 2, 2+pubLen)
-	payload = append(payload, cs.eph.PublicKey().Bytes()...)
 	sent := 0
 	// Least recently tried first (never-tried paths before all), so with more resolvers than
 	// maxHelloPaths the retries rotate through all of them.
@@ -1148,9 +1196,37 @@ func (c *Client) sendHellosLocked(cs *clientSession, now time.Time) {
 			continue
 		}
 		p.lastHello = now
-		c.sendLocked(p, &pendingQuery{p: p, sess: cs, hello: true, scout: true}, payload, now, time.Second)
+		c.sendLocked(p, &pendingQuery{p: p, sess: cs, hello: true, scout: true}, c.helloPayload(cs), now, time.Second)
 		sent++
 	}
+}
+
+// sealClean seals plain, re-sealing under a fresh packet number while the encoding contains
+// a forbidden substring. A new pn means a new nonce, so the whole ciphertext (and QNAME)
+// changes; appending padding would not, since a stream cipher's earlier bytes are unchanged.
+// This is the primary defence, because a filter that strips '-' before matching would defeat
+// breakForbidden's hyphen, which remains the fallback if resampling somehow keeps hitting
+// (and for hellos, which resample their padding in helloPayload instead). Skipped packet
+// numbers are never sent and need no bookkeeping beyond moving pkt's sent-map entry.
+// Caller holds cs.mu; returns the packet number actually used.
+func (c *Client) sealClean(cs *clientSession, pn uint64, pkt *sentPkt, plain []byte) (uint64, []byte) {
+	payload := cs.seal.sealUp(cs.sid, pn, plain)
+	for range 16 {
+		if _, _, bad := findForbidden(b32Append(nil, payload), c.z.dotless, c.z.forbidden); !bad {
+			return pn, payload
+		}
+		if pkt != nil {
+			delete(cs.sent, pn)
+		}
+		pn = cs.nextPN
+		cs.nextPN++
+		if pkt != nil {
+			pkt.pn = pn
+			cs.sent[pn] = pkt
+		}
+		payload = cs.seal.sealUp(cs.sid, pn, plain)
+	}
+	return pn, payload
 }
 
 func (c *Client) sendDataLocked(cs *clientSession, p *path, now time.Time, allowDup bool) {
@@ -1165,7 +1241,13 @@ func (c *Client) sendDataLocked(cs *clientSession, p *path, now time.Time, allow
 	if !p.probing && p.successes >= 3 && p.nameLen < c.cfg.MaxQName && p.probeFails < 2 {
 		nameLen, probe, p.probing = c.cfg.MaxQName, true, true
 	}
-	budget := c.z.maxPayload(nameLen) - 4 - tagLen - 1
+	// Reserve two name characters so breakForbidden can insert '-' without exceeding
+	// the name cap; costs about a payload byte only at full-size names.
+	reserve := 0
+	if len(c.z.forbidden) > 0 {
+		reserve = 2
+	}
+	budget := c.z.maxPayload(nameLen-reserve) - 4 - tagLen - 1
 	if !p.verified {
 		budget = minPlain // probe: don't strand data on a path that may be dead
 	}
@@ -1197,7 +1279,7 @@ func (c *Client) sendDataLocked(cs *clientSession, p *path, now time.Time, allow
 	}
 	highLoss := p.lossRate() > 0.15
 	dup := allowDup && pkt != nil && len(pkt.streams) > 0 && p.verified && (!cs.hasData() || isStreamStart || (highLoss && c.liveQueriesLocked() < c.cfg.MaxInflight/2))
-	payload := cs.seal.sealUp(cs.sid, pn, plain)
+	pn, payload := c.sealClean(cs, pn, pkt, plain)
 	cs.mu.Unlock()
 	dbg("cli send pn=%d path=%s plain=%x", pn, p.addr, plain)
 
