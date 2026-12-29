@@ -58,7 +58,7 @@ flowchart LR
 ## 🌟 Key Features
 
 - **Blazing Fast Protocol**: Zero-RTT connection initiation, loss-tolerant selective retransmissions, and out-of-order segment assembly.
-- **Smart Adaptive Real-Time Network Tuner (RFC 6298 EWMA)**: Dynamically adjusts connection timeouts, jitter metrics, and auto-scales Reed-Solomon Forward Error Correction (FEC) redundancy between **12.5% and 33.3%** during severe packet loss.
+- **Smart Adaptive Real-Time Network Tuner (RFC 6298 EWMA)**: Dynamically adjusts connection timeouts and jitter metrics from measured RTT and loss. (An experimental Reed-Solomon FEC implementation exists in the tree but is **not wired into the data path** yet; loss recovery today is selective retransmission.)
 - **Multi-Domain Failover & Racing**: Configure multiple subdomains (`DOMAINS = ["s1.domain.com", "s2.domain.com"]`). If one domain is throttled or blacklisted by an ISP, the client switches instantly without disconnecting your streams.
 - **Privacy Shield & Redaction (`soar://locked`)**: Share server configurations without exposing sensitive domain names or server keys in client logs.
 - **Modern Android App (v1.4.2)**: Sleek Material 3 design, parallel latency tester, live resolver ranking, QR code sharing, clipboard auto-detection, and background Foreground Service exposing SOCKS5 on `127.0.0.1:10850`.
@@ -118,6 +118,8 @@ soar logs         # Follow live server traffic logs
 
 ---
 
+To run it as a systemd service and upgrade it, see [DEPLOY.md](DEPLOY.md).
+
 ### Phase 3: Client Setup
 
 #### 📱 Option A: Android (App v1.4.2)
@@ -149,6 +151,11 @@ Or using a TOML configuration file:
 ```bash
 ./soar-client -config client_config.toml
 ```
+
+`Client` also implements kindling's DNS-tunnel interface (`NewRoundTripper`, `MaxLength`,
+`RequestTimeout`, `IsStreamable`, `Close`), so it plugs into `kindling.WithDNSTunnel`.
+`IsStreamable` is false: kindling keeps streaming requests, which would each hold a stream for
+as long as they last, off the tunnel.
 
 ---
 
@@ -258,7 +265,7 @@ This project is built directly upon the core **Soar** loss-tolerant DNS tunnelin
 
 This ecosystem extends the foundational protocol with:
 - Intelligent Multi-Domain Failover & Racing
-- Smart Adaptive Network Tuner (RFC 6298 EWMA & dynamic Reed-Solomon FEC scaling)
+- Smart Adaptive Network Tuner (RFC 6298 EWMA timeouts; experimental FEC code present but not yet wired into the data path)
 - Windows GUI Client with System Tray & Live Telemetry
 - Android Material 3 Client with parallel resolver ranking and QR sharing
 - Privacy Shield Redaction (`soar://locked`)
