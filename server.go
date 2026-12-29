@@ -130,8 +130,9 @@ type Server struct {
 	hellos   map[[pubLen]byte]*helloEntry
 	streams  atomic.Int64
 
-	signTokens tokenBucket
-	helloQ     chan helloJob
+	signTokens  tokenBucket
+	helloTokens tokenBucket // new (uncached) handshakes only; cached replies are free
+	helloQ      chan helloJob
 
 	rrlMu       sync.Mutex
 	rrl         map[netip.Prefix]*byteBucket
@@ -202,10 +203,11 @@ func Serve(ctx context.Context, pc net.PacketConn, cfg ServerConfig) error {
 		return errors.New("soar: at least one zone must be specified")
 	}
 	s := &Server{cfg: cfg, zones: parsedZones, pc: pc, ctx: ctx, signTokens: tokenBucket{rate: 200, tokens: 200, last: time.Now()},
-		helloQ:   make(chan helloJob, 256),
-		rrl:      make(map[netip.Prefix]*byteBucket),
-		sessions: make(map[uint16]*srvSession),
-		hellos:   make(map[[pubLen]byte]*helloEntry),
+		helloTokens: tokenBucket{rate: 200, tokens: 200, last: time.Now()},
+		helloQ:      make(chan helloJob, 256),
+		rrl:         make(map[netip.Prefix]*byteBucket),
+		sessions:    make(map[uint16]*srvSession),
+		hellos:      make(map[[pubLen]byte]*helloEntry),
 	}
 	if u, ok := pc.(interface{ SetReadBuffer(int) error }); ok {
 		_ = u.SetReadBuffer(8 << 20)
@@ -344,6 +346,14 @@ func (s *Server) hello(q *query, addr net.Addr, eph []byte) {
 	// Resolvers retry and clients send the hello down several paths: answer each copy alike.
 	if h != nil {
 		s.reply(q, addr, rcodeOK, h.reply)
+		return
+	}
+	// Rate-limit new handshakes (key generation, ECDH, signing, session allocation) so a
+	// unique-hello flood is shed at a fixed rate instead of at whatever throughput the
+	// workers happen to reach; the client retries in a second. Cached retransmissions
+	// above are not charged, so resolver retries of a real hello always get through.
+	if !s.helloTokens.take(time.Now()) {
+		s.reply(q, addr, rcodeRefused, nil)
 		return
 	}
 	select {
