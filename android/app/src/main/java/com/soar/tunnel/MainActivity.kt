@@ -782,7 +782,7 @@ class MainActivity : AppCompatActivity() {
                 "Built upon the core Soar DNS tunneling protocol developed and open-sourced by Lantern (github.com/getlantern/soar) under the Apache License 2.0.\n\n" +
                 "Ecosystem Enhancements:\n" +
                 "• MasterDnsVPN & TheFeed inspired UI/UX\n" +
-                "• Smart Adaptive Real-Time Network Tuner (EWMA RTT & FEC scaling)\n" +
+                "• Smart Adaptive Real-Time Network Tuner (EWMA RTT & timeout scaling)\n" +
                 "• Full Redaction Shield on locked profiles (soar://locked)\n" +
                 "• Live card scoreboard with latency ranking, search, and region tags\n" +
                 "• QR Code profile sharing & clipboard auto-detect\n" +
