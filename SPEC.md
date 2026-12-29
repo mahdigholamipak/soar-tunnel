@@ -568,8 +568,12 @@ None of this affects compatibility, but it's most of why Soar performs as it doe
   the reference server: its greeting is held with the stream, which the server closes after a
   minute without a first record.
 - **Server safety:** the server dials only public addresses on ports 80 and 443. It caps sessions
-  and streams, rate-limits the bytes answered to each source /24 or /48 (amplification), and runs
-  hellos on a bounded worker pool.
+  and streams, rate-limits the bytes answered to each source /24 or /48 (amplification), runs
+  hellos on a bounded worker pool, and sheds new (uncached) handshakes above 200/s with REFUSED
+  (cached hello retransmissions are always answered). A stateless-cookie hello (QUIC-Retry
+  style) was considered and deferred: it needs a protocol revision and an extra round trip,
+  the cookie cannot bind to the client address (the server sees the resolver's), and session
+  allocation is already capped with unused-session eviction.
 
 ## 10. Test vectors
 
