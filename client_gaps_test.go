@@ -325,3 +325,24 @@ func TestDialRetiresOnlyAnIdleSession(t *testing.T) {
 		t.Fatal("the idle session was reused")
 	}
 }
+
+// A candidate with no RTT estimate keeps its late grace under pruneCandidatesLocked too:
+// dropping it on the old outN>=3 rule would defeat slow-path RTT learning for resolvers
+// added with AddResolver while discovery is off.
+func TestPruneCandidatesKeepsLateGrace(t *testing.T) {
+	c := gapClient(t, Config{Resolvers: []string{"192.0.2.1:53", "192.0.2.2:53"}, TCP: "off"})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	p := c.paths[1]
+	p.candidate = true
+	p.outN = 3 // three expired probes, no answer, no RTT estimate yet
+	c.pruneCandidatesLocked(now)
+	if len(c.paths) != 2 {
+		t.Fatalf("candidate pruned inside its late grace: %d paths left", len(c.paths))
+	}
+	c.pruneCandidatesLocked(now.Add(lateGrace + time.Second))
+	if len(c.paths) != 1 {
+		t.Fatalf("candidate kept past its late grace: %d paths left", len(c.paths))
+	}
+}

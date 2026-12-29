@@ -67,7 +67,11 @@ func newStream(s *session, id uint64) *stream {
 }
 
 // initialWindow is every stream's flow-control limit until the receiver advertises its own.
-const initialWindow = 256 << 10
+// SPEC.md fixes it at 32768 bytes in both directions: a larger value here lets this side send
+// past an upstream peer's advertised limit (its default receive window is 64 KiB), which the
+// peer treats as a flow-control violation and kills the session. Larger windows are reached
+// through advertise() grants, which the 1 MiB defaults send immediately.
+const initialWindow = 32 << 10
 
 // advertise sends the receive window if it's larger than the initial one. Caller holds s.mu.
 func (st *stream) advertise() {
