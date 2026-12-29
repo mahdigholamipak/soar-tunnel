@@ -86,10 +86,91 @@ func b32Decode(dst, src []byte) ([]byte, error) {
 	return dst, nil
 }
 
+// defaultForbidden are substrings some resolvers drop queries for when they appear in the
+// QNAME (observed in Iran: "v2ra", rarer "tunnel"). Matched case-insensitively against the
+// name with dots removed, so a match split by a label boundary still counts.
+var defaultForbidden = []string{"v2ra", "tunnel"}
+
 // zone is a tunnel domain in wire form, lower-cased, without the root label.
 type zone struct {
 	wire []byte // length-prefixed labels
 	text string
+	// dotless is text with dots removed, for forbidden-substring matching across the
+	// boundary between the encoded labels and the zone.
+	dotless string
+	// forbidden lists substrings breakForbidden keeps out of emitted QNAMEs.
+	// parseZone installs defaultForbidden; Config.ForbiddenSubstrings overrides it.
+	forbidden []string
+}
+
+// normalizeForbidden lower-cases and validates a configured denylist. Words must be at
+// least two alphanumeric characters: anything else either cannot appear in base32 labels
+// or would match so often that breaking it would mangle every query.
+func normalizeForbidden(words []string) ([]string, error) {
+	out := make([]string, 0, len(words))
+	for _, w := range words {
+		w = asciiLower(strings.TrimSpace(w))
+		if len(w) < 2 {
+			return nil, errors.New("soar: forbidden substring too short: " + w)
+		}
+		for i := range len(w) {
+			c := w[i]
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9') {
+				return nil, errors.New("soar: forbidden substring must be alphanumeric: " + w)
+			}
+		}
+		out = append(out, w)
+	}
+	return out, nil
+}
+
+// findForbidden returns the start index in enc of the first forbidden substring in the
+// dotless name enc+zoneDotless, and the word's length. A match may cross into the zone;
+// a match lying entirely inside the zone is not reported (it cannot be fixed by encoding
+// and is a configuration problem, warned about at client construction).
+func findForbidden(enc []byte, zoneDotless string, words []string) (int, int, bool) {
+	best, bestLen := -1, 0
+	for _, w := range words {
+		if i := bytes.Index(enc, []byte(w)); i >= 0 && (best < 0 || i < best) {
+			best, bestLen = i, len(w)
+		}
+		// Boundary-crossing matches: a suffix of enc plus a prefix of the zone.
+		for k := 1; k < len(w) && k <= len(enc); k++ {
+			if string(enc[len(enc)-k:]) == w[:k] && strings.HasPrefix(zoneDotless, w[k:]) {
+				if i := len(enc) - k; best < 0 || i < best {
+					best, bestLen = i, len(w)
+				}
+			}
+		}
+	}
+	return best, bestLen, best >= 0
+}
+
+// breakForbidden inserts '-' inside every forbidden substring in enc (the base32 text),
+// including matches crossing into the zone. The decoder skips '-', so the payload is
+// unchanged and unpatched servers accept the query. Clean input (the overwhelming common
+// case) is returned unchanged with no allocation; callers reserve two characters of name
+// headroom so insertions cannot push the name past its cap.
+func breakForbidden(enc []byte, z zone) []byte {
+	if len(z.forbidden) == 0 {
+		return enc
+	}
+	for {
+		i, wlen, ok := findForbidden(enc, z.dotless, z.forbidden)
+		if !ok {
+			return enc
+		}
+		// Insert strictly inside the match, within enc. When only the match's first
+		// character lies in enc, appending '-' at the end still breaks it.
+		pos := min(i+2, len(enc))
+		if pos <= i {
+			pos = i + 1
+		}
+		_ = wlen
+		enc = append(enc, 0)
+		copy(enc[pos+1:], enc[pos:])
+		enc[pos] = '-'
+	}
 }
 
 func parseZone(s string) (zone, error) {
@@ -114,7 +195,7 @@ func parseZone(s string) (zone, error) {
 		w = append(w, byte(len(l)))
 		w = append(w, l...)
 	}
-	z := zone{wire: w, text: s}
+	z := zone{wire: w, text: s, dotless: strings.ReplaceAll(s, ".", ""), forbidden: defaultForbidden}
 	if z.maxPayload(maxName) < 2+pubLen {
 		return zone{}, errors.New("soar: zone too long to carry a handshake")
 	}
@@ -150,7 +231,7 @@ func appendQuery(b []byte, txn uint16, payload []byte, z zone, qtype uint16, edn
 	b = binary.BigEndian.AppendUint16(b, txn)
 	b = append(b, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1) // RD; QD=1, AR=1
 	var enc [maxName]byte
-	e := b32Append(enc[:0], payload)
+	e := breakForbidden(b32Append(enc[:0], payload), z)
 	for len(e) > 0 {
 		n := min(len(e), maxLabel)
 		b = append(b, byte(n))
