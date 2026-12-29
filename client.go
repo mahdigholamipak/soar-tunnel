@@ -408,14 +408,18 @@ func (c *Client) SetPathEDNS(addr string, ednsSize uint16) {
 	}
 }
 
-// pruneCandidatesLocked drops unverified candidate paths that failed repeatedly without answering.
+// pruneCandidatesLocked drops unverified candidate paths that failed repeatedly without
+// answering. It covers candidates added with AddResolver even when discovery is off, so it must
+// judge failure the same way discovery does (p.failed): a candidate with no RTT estimate gets
+// its lateGrace first, or a slow resolver is dropped before a late answer can teach it its
+// round trip.
 func (c *Client) pruneCandidatesLocked(now time.Time) {
 	if len(c.paths) <= 1 {
 		return
 	}
 	kept := c.paths[:0]
 	for _, p := range c.paths {
-		if p.candidate && !p.verified && (p.outN >= 3 && p.inflight == 0 || (p.tcp != nil && now.Sub(p.created) > 10*time.Second)) {
+		if p.candidate && !p.verified && (p.failed(now) || (p.tcp != nil && now.Sub(p.created) > 10*time.Second)) {
 			if p.tcp != nil {
 				p.tcp.stop()
 			}
