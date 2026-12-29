@@ -59,6 +59,7 @@ flowchart LR
 
 - **Blazing Fast Protocol**: Zero-RTT connection initiation, loss-tolerant selective retransmissions, and out-of-order segment assembly.
 - **Smart Adaptive Real-Time Network Tuner (RFC 6298 EWMA)**: Dynamically adjusts connection timeouts and jitter metrics from measured RTT and loss. Loss recovery is selective retransmission of exactly the lost packets, in fresh queries.
+- **Keyword-Filter Proof QNAMEs**: Some resolvers silently drop queries whose name happens to contain a blocked substring (observed: `v2ra`, `tunnel` — random base32 hits `v2ra` about once per 4,700 full-size queries, and a poisoned hello would retry identically forever). The client guarantees no emitted query contains one: data packets are re-sealed under a fresh packet number, hellos get fresh random padding. No protocol change; works against existing servers.
 - **Multi-Domain Failover & Racing**: Configure multiple subdomains (`DOMAINS = ["s1.domain.com", "s2.domain.com"]`). If one domain is throttled or blacklisted by an ISP, the client switches instantly without disconnecting your streams.
 - **Privacy Shield & Redaction (`soar://locked`)**: Share server configurations without exposing sensitive domain names or server keys in client logs.
 - **Modern Android App (v1.4.2)**: Sleek Material 3 design, parallel latency tester, live resolver ranking, QR code sharing, clipboard auto-detection, and background Foreground Service exposing SOCKS5 on `127.0.0.1:10850`.
