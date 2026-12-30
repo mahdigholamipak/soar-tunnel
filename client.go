@@ -13,6 +13,7 @@ import (
 	"math"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -43,7 +44,7 @@ type Config struct {
 	StreamWindow uint64 // per-stream receive window. Default 256 KiB.
 	SendBuffer   int    // per-stream send buffer. Default 64 KiB.
 	MaxStreams   int    // Default 64; at most 256, so stream control frames fit the session's queue.
-	// SessionIdle retires a session with no streams and no authenticated answer for this long:
+	// SessionIdle retires a session with no streams and no query sent for this long:
 	// the next Dial handshakes again rather than reuse a session the server may have ended
 	// (an idle client sends nothing, and the reference server forgets a session after 2
 	// minutes of silence). Keep it below the server's idle timeout. Default 90s.
@@ -64,6 +65,12 @@ type Config struct {
 	DialTCP      func(ctx context.Context, network, address string) (net.Conn, error)
 	Tuner        *AdaptiveTuner
 	Logger       *slog.Logger
+	// ForbiddenSubstrings lists substrings some resolvers drop queries for when they
+	// appear in the QNAME; the client breaks them up in the encoding (the server
+	// decoder skips the inserted '-'), so no emitted query contains one. Nil uses
+	// the defaults observed in the wild ("v2ra", "tunnel"); an empty slice disables
+	// the protection.
+	ForbiddenSubstrings []string
 }
 
 // maxLimitClass is the answer-size class for MaxAnswer (512 + 48*class bytes).
@@ -167,6 +174,9 @@ type path struct {
 	tcp       *tcpLink // nil for UDP
 	sibling   bool     // a TCP path was added for this UDP path
 	candidate bool     // added by discovery; pruned if it never answers
+	// doomed: when discovery found this candidate failed without an RTT estimate. It's pruned a
+	// lateGrace later, unless a late answer meanwhile shows it's only slow.
+	doomed    time.Time
 	created   time.Time
 	qtype     uint16 // record type carrying answers: TXT, or AAAA where TXT is refused
 	srtt      time.Duration
@@ -244,7 +254,11 @@ type clientSession struct {
 	ready       chan struct{}
 	established bool
 	backlog     int
-	lastAuth    time.Time // last authenticated answer; guarded by Client.mu
+	// lastQuery is when the last query on this session went out; guarded by Client.mu. The
+	// server's idle clock runs from when a query arrives, so retirement must measure from
+	// sending, not from the answer: a held poll's answer lands Hold after the server last
+	// saw us, and measuring from it retires Hold too late — past a short server timeout.
+	lastQuery time.Time
 	// unanswered is when the first query since the last authenticated answer went out (zero if
 	// none has); guarded by Client.mu.
 	unanswered time.Time
@@ -265,11 +279,11 @@ func (cs *clientSession) busyLocked() bool {
 }
 
 // retireIfIdle ends an established session that has sat idle for limit, checking and closing
-// under one lock so a stream can't open in between. Called with Client.mu held (for lastAuth).
+// under one lock so a stream can't open in between. Called with Client.mu held (for lastQuery).
 func (cs *clientSession) retireIfIdle(now time.Time, limit time.Duration) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
-	if !cs.closed && now.Sub(cs.lastAuth) >= limit && !cs.busyLocked() {
+	if !cs.closed && now.Sub(cs.lastQuery) >= limit && !cs.busyLocked() {
 		cs.closeLocked(errSessionIdle)
 	}
 }
@@ -292,6 +306,18 @@ func NewClient(cfg Config) (*Client, error) {
 	z, err := parseZone(cfg.Zone)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.ForbiddenSubstrings != nil {
+		words, err := normalizeForbidden(cfg.ForbiddenSubstrings)
+		if err != nil {
+			return nil, err
+		}
+		z.forbidden = words
+	}
+	for _, w := range z.forbidden {
+		if strings.Contains(z.dotless, w) {
+			cfg.Logger.Warn("zone itself contains a forbidden substring; queries under it may be dropped by some resolvers", "word", w)
+		}
 	}
 	if z.maxPayload(cfg.SafeQName) < 2+pubLen {
 		return nil, errors.New("soar: SafeQName too short to carry a handshake under this zone")
@@ -405,14 +431,18 @@ func (c *Client) SetPathEDNS(addr string, ednsSize uint16) {
 	}
 }
 
-// pruneCandidatesLocked drops unverified candidate paths that failed repeatedly without answering.
+// pruneCandidatesLocked drops unverified candidate paths that failed repeatedly without
+// answering. It covers candidates added with AddResolver even when discovery is off, so it must
+// judge failure the same way discovery does (p.failed): a candidate with no RTT estimate gets
+// its lateGrace first, or a slow resolver is dropped before a late answer can teach it its
+// round trip.
 func (c *Client) pruneCandidatesLocked(now time.Time) {
 	if len(c.paths) <= 1 {
 		return
 	}
 	kept := c.paths[:0]
 	for _, p := range c.paths {
-		if p.candidate && !p.verified && (p.outN >= 3 && p.inflight == 0 || (p.tcp != nil && now.Sub(p.created) > 10*time.Second)) {
+		if p.candidate && !p.verified && (p.failed(now) || (p.tcp != nil && now.Sub(p.created) > 10*time.Second)) {
 			if p.tcp != nil {
 				p.tcp.stop()
 			}
@@ -591,6 +621,12 @@ func (c *Client) nextDeadlineLocked(now time.Time) time.Duration {
 		if p.suspended.After(now) && p.suspended.Before(next) {
 			next = p.suspended
 		}
+		// A candidate waiting out its late grace is pruned when it ends.
+		if !p.doomed.IsZero() && !p.verified && !p.hasRTT && p.outN >= 3 {
+			if t := p.doomed.Add(lateGrace); t.Before(next) {
+				next = t
+			}
+		}
 	}
 	// Discovery adds one candidate per pass: wake when the pace allows the next, or on a
 	// network where nothing answers it would decay to this one-second default.
@@ -611,8 +647,15 @@ func (p *path) rto() time.Duration {
 	if !p.hasRTT {
 		return time.Second
 	}
-	return min(max(p.srtt+max(4*p.rttvar, 50*time.Millisecond), 200*time.Millisecond), 3*time.Second)
+	return min(max(p.srtt+max(4*p.rttvar, 50*time.Millisecond), 200*time.Millisecond), maxRTO)
 }
+
+// maxRTO caps rto. Recursive resolvers retry upstream on their own timers, so a path can take
+// seconds per query and still deliver; the cap must sit above that, or every query on such a
+// path expires before its answer and the path never gets going. A path learns its RTT from
+// answers up to lateGrace past the first 1 s timeout, so up to about 4 s; the cap leaves room
+// for its variance, and stays well under deadSessionAfter, so a lost query and its retry fit.
+const maxRTO = 6 * time.Second
 
 func (p *path) lossRate() float64 {
 	if p.outN == 0 {
@@ -638,26 +681,53 @@ func (p *path) onSuccess(now time.Time, rtt time.Duration, maxWin int) {
 	p.consec = 0
 	p.rateLimitHits = 0
 	p.verified = true
+	p.doomed = time.Time{}
 	p.lastSuccess = now
 	p.successes++
-	if rtt > 0 {
-		if !p.hasRTT {
-			p.srtt, p.rttvar, p.hasRTT = rtt, rtt/2, true
-		} else {
-			d := p.srtt - rtt
-			if d < 0 {
-				d = -d
-			}
-			p.rttvar = (3*p.rttvar + d) / 4
-			p.srtt = (7*p.srtt + rtt) / 8
-		}
-	}
+	p.sampleRTT(rtt)
 	if p.cwnd < p.ssthresh {
 		p.cwnd++
 	} else {
 		p.cwnd += 1 / p.cwnd
 	}
 	p.cwnd = min(p.cwnd, float64(maxWin))
+}
+
+// sampleRTT folds a query's round trip, less any time the server held it, into srtt and rttvar
+// (RFC 6298 §2).
+func (p *path) sampleRTT(rtt time.Duration) {
+	if rtt <= 0 {
+		return
+	}
+	if !p.hasRTT {
+		p.srtt, p.rttvar, p.hasRTT = rtt, rtt/2, true
+		return
+	}
+	d := p.srtt - rtt
+	if d < 0 {
+		d = -d
+	}
+	p.rttvar = (3*p.rttvar + d) / 4
+	p.srtt = (7*p.srtt + rtt) / 8
+}
+
+// onLate takes the round trip of a query that was sent at sent and answered after it expired, as
+// a sample only when p's rto looks too short: p has no estimate yet, or its last two queries or
+// more expired, and nothing on it was answered in time since this one was sent (see onAnswer). A
+// single late answer on a path that's otherwise on time is left alone.
+//
+// The first estimate an unverified path gets this way clears its losses, which were timeouts too
+// short for it, not signs that it's dead: they would rank it behind dead resolvers, and get a
+// candidate dropped before a query could use what it learned. That happens once: a candidate that
+// keeps failing with the learned timeout is dropped as before.
+func (p *path) onLate(sent time.Time, rtt time.Duration) {
+	if (!p.hasRTT || p.consec >= 2) && p.lastSuccess.Before(sent) {
+		first := !p.hasRTT
+		p.sampleRTT(rtt)
+		if first && p.hasRTT && !p.verified {
+			p.outN, p.outIdx, p.consec = 0, 0, 0
+		}
+	}
 }
 
 // onLoss backs off on runs of losses. Random loss is scattered among successes; a resolver's
@@ -1085,9 +1155,38 @@ func (c *Client) liveQueriesLocked() int {
 	return n
 }
 
+// helloPayload builds one hello: sid 0, the ephemeral public key, and short random
+// padding. Servers ignore hello bytes past the key (SPEC §4.2), so the padding makes
+// every hello's QNAME different: a hello whose encoding happens to contain a substring
+// some resolver drops (e.g. "v2ra") is not resent identically forever, and retries on
+// other paths don't share one fate. Candidates whose encoding still contains a
+// forbidden substring are resampled; appendQuery's breakForbidden is the backstop.
+func (c *Client) helloPayload(cs *clientSession) []byte {
+	room := c.z.maxPayload(c.cfg.SafeQName) - (2 + pubLen)
+	pad := min(room, 12)
+	var payload []byte
+	for range 16 {
+		payload = make([]byte, 2, 2+pubLen+max(pad, 0))
+		payload = append(payload, cs.eph.PublicKey().Bytes()...)
+		if pad > 0 {
+			n := pad
+			if pad >= 4 {
+				var b [1]byte
+				rand.Read(b[:])
+				n = 4 + int(b[0])%(pad-3)
+			}
+			payload = append(payload, make([]byte, n)...)
+			rand.Read(payload[2+pubLen:])
+		}
+		enc := b32Append(nil, payload)
+		if _, _, bad := findForbidden(enc, c.z.dotless, c.z.forbidden); !bad {
+			return payload
+		}
+	}
+	return payload
+}
+
 func (c *Client) sendHellosLocked(cs *clientSession, now time.Time) {
-	payload := make([]byte, 2, 2+pubLen)
-	payload = append(payload, cs.eph.PublicKey().Bytes()...)
 	sent := 0
 	// Least recently tried first (never-tried paths before all), so with more resolvers than
 	// maxHelloPaths the retries rotate through all of them.
@@ -1101,9 +1200,37 @@ func (c *Client) sendHellosLocked(cs *clientSession, now time.Time) {
 			continue
 		}
 		p.lastHello = now
-		c.sendLocked(p, &pendingQuery{p: p, sess: cs, hello: true, scout: true}, payload, now, time.Second)
+		c.sendLocked(p, &pendingQuery{p: p, sess: cs, hello: true, scout: true}, c.helloPayload(cs), now, time.Second)
 		sent++
 	}
+}
+
+// sealClean seals plain, re-sealing under a fresh packet number while the encoding contains
+// a forbidden substring. A new pn means a new nonce, so the whole ciphertext (and QNAME)
+// changes; appending padding would not, since a stream cipher's earlier bytes are unchanged.
+// This is the primary defence, because a filter that strips '-' before matching would defeat
+// breakForbidden's hyphen, which remains the fallback if resampling somehow keeps hitting
+// (and for hellos, which resample their padding in helloPayload instead). Skipped packet
+// numbers are never sent and need no bookkeeping beyond moving pkt's sent-map entry.
+// Caller holds cs.mu; returns the packet number actually used.
+func (c *Client) sealClean(cs *clientSession, pn uint64, pkt *sentPkt, plain []byte) (uint64, []byte) {
+	payload := cs.seal.sealUp(cs.sid, pn, plain)
+	for range 16 {
+		if _, _, bad := findForbidden(b32Append(nil, payload), c.z.dotless, c.z.forbidden); !bad {
+			return pn, payload
+		}
+		if pkt != nil {
+			delete(cs.sent, pn)
+		}
+		pn = cs.nextPN
+		cs.nextPN++
+		if pkt != nil {
+			pkt.pn = pn
+			cs.sent[pn] = pkt
+		}
+		payload = cs.seal.sealUp(cs.sid, pn, plain)
+	}
+	return pn, payload
 }
 
 func (c *Client) sendDataLocked(cs *clientSession, p *path, now time.Time, allowDup bool) {
@@ -1118,7 +1245,13 @@ func (c *Client) sendDataLocked(cs *clientSession, p *path, now time.Time, allow
 	if !p.probing && p.successes >= 3 && p.nameLen < c.cfg.MaxQName && p.probeFails < 2 {
 		nameLen, probe, p.probing = c.cfg.MaxQName, true, true
 	}
-	budget := c.z.maxPayload(nameLen) - 4 - tagLen - 1
+	// Reserve two name characters so breakForbidden can insert '-' without exceeding
+	// the name cap; costs about a payload byte only at full-size names.
+	reserve := 0
+	if len(c.z.forbidden) > 0 {
+		reserve = 2
+	}
+	budget := c.z.maxPayload(nameLen-reserve) - 4 - tagLen - 1
 	if !p.verified {
 		budget = minPlain // probe: don't strand data on a path that may be dead
 	}
@@ -1150,13 +1283,15 @@ func (c *Client) sendDataLocked(cs *clientSession, p *path, now time.Time, allow
 	}
 	highLoss := p.lossRate() > 0.15
 	dup := allowDup && pkt != nil && len(pkt.streams) > 0 && p.verified && (!cs.hasData() || isStreamStart || (highLoss && c.liveQueriesLocked() < c.cfg.MaxInflight/2))
-	payload := cs.seal.sealUp(cs.sid, pn, plain)
+	pn, payload := c.sealClean(cs, pn, pkt, plain)
 	cs.mu.Unlock()
 	dbg("cli send pn=%d path=%s plain=%x", pn, p.addr, plain)
 
 	timeout := p.rto()
 	if !data {
-		timeout += c.cfg.Hold
+		// The hold the query asks for, which the header caps at 1.5 s, not the configured one:
+		// waiting out a longer Hold would only delay a lost poll's retry.
+		timeout += time.Duration(holdClass) * 100 * time.Millisecond
 	}
 	if cs.unanswered.IsZero() {
 		cs.unanswered = now
@@ -1194,6 +1329,9 @@ func (c *Client) sendLocked(p *path, q *pendingQuery, payload []byte, now time.T
 	}
 	q.question = msg[hdrLen : end+4]
 	q.sent, q.deadline = now, now.Add(timeout)
+	if q.sess != nil {
+		q.sess.lastQuery = now
+	}
 	q.seq = p.nextSeq
 
 	p.nextSeq++
@@ -1292,7 +1430,7 @@ func (c *Client) onAnswer(msg []byte) {
 		return // forged or corrupt: keep waiting for the real answer
 	}
 	delete(c.pending, a.txn)
-	cs.lastAuth, cs.unanswered = now, time.Time{}
+	cs.unanswered = time.Time{}
 	// The liveness clock runs from the first query since the last authenticated answer. With
 	// other queries still out it restarts now rather than stopping: if every path then goes
 	// dead, nothing new is sent to restart it, and the session must still be presumed lost.
@@ -1317,6 +1455,12 @@ func (c *Client) onAnswer(msg []byte) {
 	}
 	cs.mu.Unlock()
 	if late {
+		// The query already counted as lost. Its round trip is a sample only if no answer on
+		// this path came in time since it was sent: then rto is too short for the path, which
+		// would otherwise never learn how slow it is, and every query on it would keep expiring
+		// before its answer. A path answering on time is left alone, since a late answer there
+		// may be a resolver's own retry, whose round trip the client can't measure.
+		p.onLate(q.sent, now.Sub(q.sent)-held)
 		return
 	}
 	p.inflight--
@@ -1339,6 +1483,10 @@ func (c *Client) onHelloLocked(q *pendingQuery, reply []byte, now time.Time) {
 	if !q.expired {
 		p.inflight--
 		p.onSuccess(now, now.Sub(q.sent), c.cfg.MaxPathWindow)
+	} else {
+		// As with a late data answer: without the sample, a resolver slower than the first 1 s
+		// timeout probes with that timeout again, and discovery drops it before it can learn.
+		p.onLate(q.sent, now.Sub(q.sent))
 	}
 	if cs.established {
 		return
@@ -1348,6 +1496,6 @@ func (c *Client) onHelloLocked(q *pendingQuery, reply []byte, now time.Time) {
 	cs.wakeFn = c.wake
 	cs.sid = sid
 	cs.established = true
-	cs.lastAuth = now
+	cs.lastQuery = now
 	close(cs.ready)
 }

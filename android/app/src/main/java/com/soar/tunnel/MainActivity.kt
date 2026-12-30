@@ -782,13 +782,15 @@ class MainActivity : AppCompatActivity() {
                 "Built upon the core Soar DNS tunneling protocol developed and open-sourced by Lantern (github.com/getlantern/soar) under the Apache License 2.0.\n\n" +
                 "Ecosystem Enhancements:\n" +
                 "• MasterDnsVPN & TheFeed inspired UI/UX\n" +
-                "• Smart Adaptive Real-Time Network Tuner (EWMA RTT & FEC scaling)\n" +
+                "• Smart Adaptive Real-Time Network Tuner (EWMA RTT & timeout scaling)\n" +
                 "• Full Redaction Shield on locked profiles (soar://locked)\n" +
                 "• Live card scoreboard with latency ranking, search, and region tags\n" +
                 "• QR Code profile sharing & clipboard auto-detect\n" +
                 "• Multi-domain failover & EWMA latency probing\n" +
                 "• In-app GitHub release updates\n\n" +
-                "Repository: github.com/mahdigholamipak/soar-tunnel"
+                "Repository: github.com/mahdigholamipak/soar-tunnel\n\n" +
+                "Signing certificate (SHA-256):\n" +
+                (UpdateManager.installedSigningFingerprint(this) ?: "unavailable")
             )
             .setPositiveButton("OK", null)
             .show()

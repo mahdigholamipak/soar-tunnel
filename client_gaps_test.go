@@ -298,14 +298,14 @@ func TestDialRetiresOnlyAnIdleSession(t *testing.T) {
 	defer cancel()
 	c.mu.Lock()
 	cs := establish(c)
-	cs.lastAuth = time.Now().Add(-59 * time.Second)
+	cs.lastQuery = time.Now().Add(-59 * time.Second)
 	c.mu.Unlock()
 	if got, err := c.session(ctx); err != nil || got != cs {
 		t.Fatalf("a session not yet idle was retired: %v", err)
 	}
 
 	c.mu.Lock()
-	cs.lastAuth = time.Now().Add(-2 * time.Minute)
+	cs.lastQuery = time.Now().Add(-2 * time.Minute)
 	cs.mu.Lock()
 	cs.openStream()
 	cs.mu.Unlock()
@@ -316,12 +316,55 @@ func TestDialRetiresOnlyAnIdleSession(t *testing.T) {
 
 	c.mu.Lock()
 	cs = establish(c)
-	cs.lastAuth = time.Now().Add(-2 * time.Minute)
+	cs.lastQuery = time.Now().Add(-2 * time.Minute)
 	c.mu.Unlock()
 	c.session(ctx) // nothing answers the new hello, so this times out
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !cs.isClosed() || c.sess == cs {
 		t.Fatal("the idle session was reused")
+	}
+}
+
+// Retirement measures idle from the last query sent, not from its answer: a poll held for
+// Hold answers long after the server last saw the session, so an answer-based clock retires
+// Hold too late and can dial a session the server already forgot (the fork's 800ms default
+// Hold against a 1s server idle timeout did exactly that in CI).
+func TestDialRetiresFromLastQueryNotHeldAnswer(t *testing.T) {
+	c := gapClient(t, Config{Resolvers: []string{"192.0.2.1:53"}, TCP: "off", SessionIdle: 500 * time.Millisecond})
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	c.mu.Lock()
+	cs := establish(c)
+	// Last query went out 900ms ago; its held answer arrived 100ms ago. The server's idle
+	// clock has run for 900ms, past the 500ms limit, however fresh the answer feels.
+	cs.lastQuery = time.Now().Add(-900 * time.Millisecond)
+	c.mu.Unlock()
+	c.session(ctx) // nothing answers the new hello, so this times out
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !cs.isClosed() || c.sess == cs {
+		t.Fatal("session idle past SessionIdle since its last query was reused")
+	}
+}
+
+// A candidate with no RTT estimate keeps its late grace under pruneCandidatesLocked too:
+// dropping it on the old outN>=3 rule would defeat slow-path RTT learning for resolvers
+// added with AddResolver while discovery is off.
+func TestPruneCandidatesKeepsLateGrace(t *testing.T) {
+	c := gapClient(t, Config{Resolvers: []string{"192.0.2.1:53", "192.0.2.2:53"}, TCP: "off"})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	p := c.paths[1]
+	p.candidate = true
+	p.outN = 3 // three expired probes, no answer, no RTT estimate yet
+	c.pruneCandidatesLocked(now)
+	if len(c.paths) != 2 {
+		t.Fatalf("candidate pruned inside its late grace: %d paths left", len(c.paths))
+	}
+	c.pruneCandidatesLocked(now.Add(lateGrace + time.Second))
+	if len(c.paths) != 1 {
+		t.Fatalf("candidate kept past its late grace: %d paths left", len(c.paths))
 	}
 }

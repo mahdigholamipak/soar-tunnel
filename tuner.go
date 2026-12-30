@@ -14,8 +14,8 @@ type NetworkProfileMode string
 const (
 	ModeUltraFast NetworkProfileMode = "ultra_fast" // <90ms RTT, <2% loss: aggressively low timeouts, high concurrency
 	ModeBalanced  NetworkProfileMode = "balanced"   // 90-250ms RTT: standard mobile / broadband tuning
-	ModeResilient NetworkProfileMode = "resilient"  // >250ms RTT or >8% loss: extended timeouts, increased FEC parity
-	ModeCrisis    NetworkProfileMode = "crisis"     // >20% loss or heavy dampening: max FEC redundancy, conservative concurrency
+	ModeResilient NetworkProfileMode = "resilient"  // >250ms RTT or >8% loss: extended timeouts, conservative concurrency
+	ModeCrisis    NetworkProfileMode = "crisis"     // >20% loss or heavy dampening: longest timeouts, conservative concurrency
 )
 
 // TunerSnapshot provides a thread-safe snapshot of tuning recommendations and telemetry.
@@ -25,14 +25,13 @@ type TunerSnapshot struct {
 	Jitter       time.Duration      `json:"jitter"`
 	LossRate     float64            `json:"loss_rate"`
 	DialTimeout  time.Duration      `json:"dial_timeout"`
-	FECParity    int                `json:"fec_parity"`
 	MaxWindow    int                `json:"max_window"`
 	ConsecLosses int                `json:"consec_losses"`
 	TotalSamples uint64             `json:"total_samples"`
 }
 
 // AdaptiveTuner continuously tracks latency samples, jitter, and packet loss
-// to self-tune dial timeouts, FEC parity rates, and congestion window bounds.
+// to self-tune dial timeouts and congestion window bounds.
 type AdaptiveTuner struct {
 	mu sync.RWMutex
 
@@ -46,7 +45,6 @@ type AdaptiveTuner struct {
 
 	cachedMode    NetworkProfileMode
 	cachedTimeout time.Duration
-	cachedFEC     int
 	cachedMaxWin  int
 
 	lastUpdate time.Time
@@ -60,7 +58,6 @@ func NewAdaptiveTuner() *AdaptiveTuner {
 		lossEWMA:      0.0,
 		cachedMode:    ModeBalanced,
 		cachedTimeout: 3500 * time.Millisecond,
-		cachedFEC:     6,
 		cachedMaxWin:  6,
 		lastUpdate:    time.Now(),
 	}
@@ -108,25 +105,21 @@ func (t *AdaptiveTuner) recomputeLocked() {
 	case t.lossEWMA >= 0.18 || t.consecLosses >= 3:
 		t.cachedMode = ModeCrisis
 		t.cachedTimeout = 5500 * time.Millisecond
-		t.cachedFEC = 2 // 1 parity per 2 data packets (50% redundancy, survivability during severe packet drops)
 		t.cachedMaxWin = 3
 	case t.lossEWMA >= 0.07 || t.ewmaRTT > 280.0:
 		t.cachedMode = ModeResilient
 		calcTimeout := time.Duration(math.Max(2500, math.Min(6000, 3.5*t.ewmaRTT))) * time.Millisecond
 		t.cachedTimeout = calcTimeout
-		t.cachedFEC = 3 // 1 parity per 3 data packets (33% redundancy)
 		t.cachedMaxWin = 6
 	case t.ewmaRTT < 85.0 && t.lossEWMA < 0.02:
 		t.cachedMode = ModeUltraFast
 		calcTimeout := time.Duration(math.Max(1500, math.Min(3000, 2.5*t.ewmaRTT))) * time.Millisecond
 		t.cachedTimeout = calcTimeout
-		t.cachedFEC = 8 // 1 parity per 8 data packets (12.5% redundancy)
 		t.cachedMaxWin = 16
 	default:
 		t.cachedMode = ModeBalanced
 		calcTimeout := time.Duration(math.Max(2000, math.Min(4500, 3.0*t.ewmaRTT))) * time.Millisecond
 		t.cachedTimeout = calcTimeout
-		t.cachedFEC = 5 // 1 parity per 5 data packets (20% redundancy)
 		t.cachedMaxWin = 10
 	}
 }
@@ -136,13 +129,6 @@ func (t *AdaptiveTuner) DialTimeout() time.Duration {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.cachedTimeout
-}
-
-// FECParityRate returns the recommended FEC parity interval.
-func (t *AdaptiveTuner) FECParityRate() int {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return t.cachedFEC
 }
 
 // MaxWindow returns the recommended concurrency window bound.
@@ -188,7 +174,6 @@ func (t *AdaptiveTuner) Snapshot() TunerSnapshot {
 		Jitter:       time.Duration(t.ewmaVar) * time.Millisecond,
 		LossRate:     t.lossEWMA,
 		DialTimeout:  t.cachedTimeout,
-		FECParity:    t.cachedFEC,
 		MaxWindow:    t.cachedMaxWin,
 		ConsecLosses: t.consecLosses,
 		TotalSamples: t.totalSamples.Load(),
@@ -213,13 +198,12 @@ func ComputeResolverScore(rttMs float64, successes, failures int) float64 {
 // TelemetryLine formats the tuner state into an easily parseable line for GUI clients.
 func (t *AdaptiveTuner) TelemetryLine(bestResolvers, totalResolvers int) string {
 	s := t.Snapshot()
-	return fmt.Sprintf("[TUNER] mode=%s rtt_ewma=%.1fms jitter=%.1fms loss=%.1f%% dial_timeout=%.2fs fec=1:%d max_win=%d best=%d total=%d",
+	return fmt.Sprintf("[TUNER] mode=%s rtt_ewma=%.1fms jitter=%.1fms loss=%.1f%% dial_timeout=%.2fs max_win=%d best=%d total=%d",
 		s.Mode,
 		float64(s.EWMARTT.Milliseconds()),
 		float64(s.Jitter.Milliseconds()),
 		s.LossRate*100.0,
 		s.DialTimeout.Seconds(),
-		s.FECParity,
 		s.MaxWindow,
 		bestResolvers,
 		totalResolvers,

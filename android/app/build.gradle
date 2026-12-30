@@ -3,6 +3,13 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
+def soarKeystorePath = System.getenv('SOAR_KEYSTORE_PATH')
+def soarKeystorePassword = System.getenv('SOAR_KEYSTORE_PASSWORD')
+def soarKeyAlias = System.getenv('SOAR_KEY_ALIAS')
+def soarKeyPassword = System.getenv('SOAR_KEY_PASSWORD')
+def soarSigningReady = soarKeystorePath && soarKeystorePassword && soarKeyAlias && soarKeyPassword
+
+
 android {
     namespace 'com.soar.tunnel'
     compileSdk 34
@@ -19,12 +26,20 @@ android {
         }
     }
 
+    // Release signing material comes ONLY from the environment (CI secrets
+    // or the maintainer's offline machine). Never commit a keystore or
+    // passwords: the previous in-repo key is treated as compromised.
+    // Required for release builds:
+    //   SOAR_KEYSTORE_PATH, SOAR_KEYSTORE_PASSWORD,
+    //   SOAR_KEY_ALIAS, SOAR_KEY_PASSWORD
     signingConfigs {
-        release {
-            storeFile file('../keystore/release.jks')
-            storePassword '***REMOVED***'
-            keyAlias 'soar'
-            keyPassword '***REMOVED***'
+        if (soarSigningReady) {
+            release {
+                storeFile file(soarKeystorePath)
+                storePassword soarKeystorePassword
+                keyAlias soarKeyAlias
+                keyPassword soarKeyPassword
+            }
         }
     }
 
@@ -42,12 +57,15 @@ android {
 
     buildTypes {
         release {
-            signingConfig signingConfigs.release
+            if (soarSigningReady) {
+                signingConfig signingConfigs.release
+            }
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
         debug {
-            signingConfig signingConfigs.release
+            // Default Android debug key. Never sign debug builds with the
+            // release key.
         }
     }
 
@@ -73,4 +91,21 @@ dependencies {
     implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3'
     implementation 'com.google.zxing:core:3.5.3'
+    testImplementation 'junit:junit:4.13.2'
+}
+
+// Fail fast and clearly instead of silently producing an unsigned or
+// wrongly-signed release APK.
+gradle.taskGraph.whenReady { graph ->
+    def wantsRelease = graph.allTasks.any {
+        it.name.toLowerCase().contains('release') &&
+        (it.name.startsWith('assemble') || it.name.startsWith('bundle') || it.name.startsWith('package'))
+    }
+    if (wantsRelease && !soarSigningReady) {
+        throw new GradleException(
+            'Release signing is not configured. Set SOAR_KEYSTORE_PATH, ' +
+            'SOAR_KEYSTORE_PASSWORD, SOAR_KEY_ALIAS and SOAR_KEY_PASSWORD ' +
+            '(CI secrets or your offline machine). The old in-repo keystore ' +
+            'was removed and must be treated as compromised.')
+    }
 }

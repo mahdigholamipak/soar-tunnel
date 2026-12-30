@@ -35,3 +35,11 @@ android/app/src/main/assets/soar-client*
 Thumbs.db
 Desktop.ini
 .DS_Store
+__pycache__/
+
+# Signing material — never commit (previous in-repo key is compromised)
+*.jks
+*.keystore
+*.p12
+keystore/
+android/keystore/
