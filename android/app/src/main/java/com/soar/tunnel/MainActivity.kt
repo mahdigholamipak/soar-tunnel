@@ -788,7 +788,9 @@ class MainActivity : AppCompatActivity() {
                 "• QR Code profile sharing & clipboard auto-detect\n" +
                 "• Multi-domain failover & EWMA latency probing\n" +
                 "• In-app GitHub release updates\n\n" +
-                "Repository: github.com/mahdigholamipak/soar-tunnel"
+                "Repository: github.com/mahdigholamipak/soar-tunnel\n\n" +
+                "Signing certificate (SHA-256):\n" +
+                (UpdateManager.installedSigningFingerprint(this) ?: "unavailable")
             )
             .setPositiveButton("OK", null)
             .show()
