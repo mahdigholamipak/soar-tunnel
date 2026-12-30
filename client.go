@@ -44,7 +44,7 @@ type Config struct {
 	StreamWindow uint64 // per-stream receive window. Default 256 KiB.
 	SendBuffer   int    // per-stream send buffer. Default 64 KiB.
 	MaxStreams   int    // Default 64; at most 256, so stream control frames fit the session's queue.
-	// SessionIdle retires a session with no streams and no authenticated answer for this long:
+	// SessionIdle retires a session with no streams and no query sent for this long:
 	// the next Dial handshakes again rather than reuse a session the server may have ended
 	// (an idle client sends nothing, and the reference server forgets a session after 2
 	// minutes of silence). Keep it below the server's idle timeout. Default 90s.
@@ -254,7 +254,11 @@ type clientSession struct {
 	ready       chan struct{}
 	established bool
 	backlog     int
-	lastAuth    time.Time // last authenticated answer; guarded by Client.mu
+	// lastQuery is when the last query on this session went out; guarded by Client.mu. The
+	// server's idle clock runs from when a query arrives, so retirement must measure from
+	// sending, not from the answer: a held poll's answer lands Hold after the server last
+	// saw us, and measuring from it retires Hold too late — past a short server timeout.
+	lastQuery time.Time
 	// unanswered is when the first query since the last authenticated answer went out (zero if
 	// none has); guarded by Client.mu.
 	unanswered time.Time
@@ -275,11 +279,11 @@ func (cs *clientSession) busyLocked() bool {
 }
 
 // retireIfIdle ends an established session that has sat idle for limit, checking and closing
-// under one lock so a stream can't open in between. Called with Client.mu held (for lastAuth).
+// under one lock so a stream can't open in between. Called with Client.mu held (for lastQuery).
 func (cs *clientSession) retireIfIdle(now time.Time, limit time.Duration) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
-	if !cs.closed && now.Sub(cs.lastAuth) >= limit && !cs.busyLocked() {
+	if !cs.closed && now.Sub(cs.lastQuery) >= limit && !cs.busyLocked() {
 		cs.closeLocked(errSessionIdle)
 	}
 }
@@ -1325,6 +1329,9 @@ func (c *Client) sendLocked(p *path, q *pendingQuery, payload []byte, now time.T
 	}
 	q.question = msg[hdrLen : end+4]
 	q.sent, q.deadline = now, now.Add(timeout)
+	if q.sess != nil {
+		q.sess.lastQuery = now
+	}
 	q.seq = p.nextSeq
 
 	p.nextSeq++
@@ -1423,7 +1430,7 @@ func (c *Client) onAnswer(msg []byte) {
 		return // forged or corrupt: keep waiting for the real answer
 	}
 	delete(c.pending, a.txn)
-	cs.lastAuth, cs.unanswered = now, time.Time{}
+	cs.unanswered = time.Time{}
 	// The liveness clock runs from the first query since the last authenticated answer. With
 	// other queries still out it restarts now rather than stopping: if every path then goes
 	// dead, nothing new is sent to restart it, and the session must still be presumed lost.
@@ -1489,6 +1496,6 @@ func (c *Client) onHelloLocked(q *pendingQuery, reply []byte, now time.Time) {
 	cs.wakeFn = c.wake
 	cs.sid = sid
 	cs.established = true
-	cs.lastAuth = now
+	cs.lastQuery = now
 	close(cs.ready)
 }
