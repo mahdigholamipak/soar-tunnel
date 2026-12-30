@@ -515,10 +515,12 @@ func (ss *srvSession) onQuery(q *query, addr net.Addr, p []byte) {
 		ss.lastSeen = now
 		ss.used.Store(true)
 	}
-	limit := min(512+48*limitClass, q.edns)
-	if limitClass == 15 && q.edns > 1232 {
-		limit = min(q.edns, 1400)
-	}
+	// Cap answers at 1232 bytes (DNS Flag Day size) even when the resolver
+	// advertises more: field resolvers that advertise 1400 have been seen to
+	// drop the larger answers on the client leg, starving downlink while
+	// small hello answers still arrive.
+	limit := min(512+48*limitClass, q.edns, 1232)
+	dbg("srv limit class=%d edns=%d limit=%d qsize=%d", limitClass, q.edns, limit, q.size)
 	hq := &heldQuery{q: q, addr: addr, upPN: pn, limit: limit, at: now}
 	hold := min(time.Duration(holdClass)*100*time.Millisecond, ss.srv.cfg.MaxHold)
 	var out []sendItem
